@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qsl
@@ -449,8 +449,34 @@ async def on_successful_payment(message: Message) -> None:
     )
 
 
-# --- FastAPI ---
-app = FastAPI(title="Telegram Stars Shop & Admin")
+# --- Запуск бота и FastAPI ---
+async def run_bot() -> None:
+    while True:
+        try:
+            logger.info("Polling бота запущен")
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Сбой polling бота, рестарт через 5с: %s", exc)
+            await asyncio.sleep(5)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    bot_task = asyncio.create_task(run_bot())
+    try:
+        yield
+    finally:
+        bot_task.cancel()
+        try:
+            await bot_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Telegram Stars Shop & Admin", lifespan=lifespan)
 
 
 class InvoiceRequest(BaseModel):
@@ -695,24 +721,32 @@ async def storefront_page(_: Request) -> str:
     }
 
     async function load() {
-      const res = await fetch("/api/products");
-      const data = await res.json();
-      listEl.innerHTML = "";
-      for (const p of data.products) {
-        const card = document.createElement("div");
-        card.className = "card";
-        card.innerHTML = `
-          <div class="row">
-            <div>
-              <div><strong>${p.name}</strong> <span class="muted">(${p.category})</span></div>
-              <div class="muted">${p.description || ""}</div>
+      try {
+        const res = await fetch("/api/products");
+        const data = await res.json();
+        if (!res.ok) {
+          listEl.textContent = data.detail || "Ошибка загрузки товаров";
+          return;
+        }
+        listEl.innerHTML = "";
+        for (const p of data.products) {
+          const card = document.createElement("div");
+          card.className = "card";
+          card.innerHTML = `
+            <div class="row">
+              <div>
+                <div><strong>${p.name}</strong> <span class="muted">(${p.category})</span></div>
+                <div class="muted">${p.description || ""}</div>
+              </div>
+              <div class="price">${p.stars_price} ⭐</div>
             </div>
-            <div class="price">${p.stars_price} ⭐</div>
-          </div>
-          <div style="margin-top:10px;"><button type="button">Купить за ${p.stars_price} ⭐</button></div>
-        `;
-        card.querySelector("button").addEventListener("click", (e) => buy(p.id, e.currentTarget));
-        listEl.appendChild(card);
+            <div style="margin-top:10px;"><button type="button">Купить за ${p.stars_price} ⭐</button></div>
+          `;
+          card.querySelector("button").addEventListener("click", (e) => buy(p.id, e.currentTarget));
+          listEl.appendChild(card);
+        }
+      } catch (_) {
+        listEl.textContent = "Не удалось загрузить каталог";
       }
     }
     load();
@@ -913,28 +947,11 @@ async def admin_ui_page(_: Request) -> str:
 """
 
 
-# --- Запуск ---
-async def run_bot() -> None:
-    while True:
-        try:
-            logger.info("Polling бота запущен")
-            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-        except asyncio.CancelledError:
-            break
-        except Exception as exc:
-            logger.exception("Сбой polling бота, рестарт через 5с: %s", exc)
-            await asyncio.sleep(5)
-
-
-async def run_web() -> None:
-    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
-    server = uvicorn.Server(config)
-    await server.serve()
-
-
 async def main() -> None:
     init_db()
-    await asyncio.gather(run_bot(), run_web())
+    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
+    server = uvicorn.Server(config)
+    await asyncio.gather(run_bot(), server.serve())
 
 
 if __name__ == "__main__":
