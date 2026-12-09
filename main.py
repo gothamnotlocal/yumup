@@ -1,5 +1,6 @@
 import asyncio, os, sqlite3, secrets, html
 from datetime import datetime
+from typing import Optional
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
@@ -224,11 +225,22 @@ def page(body):
 
 
 app = FastAPI(title="Shop Admin")
+polling_task: Optional[asyncio.Task] = None
 
 
 @app.on_event("startup")
 async def on_startup():
+    global polling_task
     init_db()
+    polling_task = asyncio.create_task(dp.start_polling(bot))
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    global polling_task
+    if polling_task and not polling_task.done():
+        polling_task.cancel()
+    await bot.session.close()
 
 
 def render_status_select(current_status: str) -> str:
@@ -319,20 +331,6 @@ async def order_status(oid: int, status: str = Form(...), credentials: HTTPBasic
     return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
 
 
-async def run_bot():
-    await dp.start_polling(bot)
-
-
-async def run_web():
-    config = uvicorn.Config(app, host=ADMIN_HOST, port=ADMIN_PORT, log_level="info")
-    server = uvicorn.Server(config)
-    await server.serve()
-
-
-async def main():
-    init_db()
-    await asyncio.gather(run_bot(), run_web())
-
-
 if __name__ == "__main__":
-    asyncio.run(main())
+    init_db()
+    uvicorn.run(app, host=ADMIN_HOST, port=ADMIN_PORT, log_level="info")
