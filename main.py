@@ -231,6 +231,15 @@ async def on_startup():
     init_db()
 
 
+def render_status_select(current_status: str) -> str:
+    statuses = ["Новая", "В работе", "Выполнена", "Отменена"]
+    options = []
+    for s in statuses:
+        sel = " selected" if s == current_status else ""
+        options.append(f"<option{sel}>{s}</option>")
+    return f"<select name='status'>{''.join(options)}</select>"
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request, credentials: HTTPBasicCredentials = Depends(security)):
     check_auth(credentials)
@@ -255,8 +264,9 @@ async def dashboard(request: Request, credentials: HTTPBasicCredentials = Depend
         f"<td>{html.escape(r['product'])}<br>{html.escape(r['price'])}</td>"
         f"<td>{html.escape(r['full_name'] or '')}<br>@{html.escape(r['username'] or '—')}<br>ID: {r['user_id']}</td>"
         f"<td>{html.escape(r['details'] or '')}</td><td><form method='post' action='/order/{r['id']}/status'>"
-        f"<select name='status'>{''.join(f'<option {\"selected\" if s==r[\"status\"] else \"\"}>{s}</option>' for s in ['Новая','В работе','Выполнена','Отменена'])}</select>"
-        f"<button>Обновить</button></form></td></tr>" for r in orders
+        f"{render_status_select(r['status'])}"
+        f"<button>Обновить</button></form></td></tr>"
+        for r in orders
     )
     body = f"""<h1>Админ-панель магазина</h1><p class='muted'>Всего заявок: {total}. Новые заявки также приходят в Telegram.</p>
     <section class='card'><h2>Добавить товар</h2><form class='row' method='post' action='/product/add'>
