@@ -101,7 +101,6 @@ def init_db():
             )
             """
         )
-        # Мягкая миграция, если таблица orders уже существовала без новых колонок
         cols = {r["name"] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
         if "stars_amount" not in cols:
             c.execute("ALTER TABLE orders ADD COLUMN stars_amount INTEGER NOT NULL DEFAULT 0")
@@ -142,6 +141,9 @@ def parse_stars_price(price_text: str) -> Optional[int]:
 
 class OrderForm(StatesGroup):
     details = State()
+
+
+pending_details: dict[int, str] = {}
 
 
 def kb_categories():
@@ -317,7 +319,6 @@ async def create_order_choice(message: Message, state: FSMContext):
             ],
         )
 
-    # Сохраняем черновик комментария в памяти пользователя через временную таблицу/словарь
     pending_details[message.from_user.id] = details
     await message.answer(
         f"Позиция: <b>{html.escape(p['name'])}</b> ({html.escape(p['price'])})\n"
@@ -326,9 +327,6 @@ async def create_order_choice(message: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
-
-
-pending_details: dict[int, str] = {}
 
 
 @dp.callback_query(F.data.startswith("req:"))
@@ -348,7 +346,16 @@ async def submit_unpaid_request(call: CallbackQuery):
             INSERT INTO orders(user_id, username, full_name, category, product, price, details, status, created_at)
             VALUES(?, ?, ?, ?, ?, ?, ?, 'Новая', ?)
             """,
-            (u.id, u.username or "", u.full_name, p["category"], p["name"], p["price"], details, now_str),
+            (
+                u.id,
+                u.username or "",
+                u.full_name,
+                p["category"],
+                p["name"],
+                p["price"],
+                details,
+                now_str,
+            ),
         )
         order_id = cur.lastrowid
 
