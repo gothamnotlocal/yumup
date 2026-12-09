@@ -515,22 +515,23 @@ def check_auth(credentials: HTTPBasicCredentials):
 
 
 def page(body: str) -> str:
-    return 
-        """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Админ-панель</title><style>
-    *{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif}
-    main{max-width:1100px;margin:35px auto;padding:0 16px}h1{font-size:26px}h2{font-size:19px;margin-top:30px}
-    .card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:16px;margin:12px 0}
-    input,select{background:#111114;color:#eee;border:1px solid #45454b;border-radius:8px;padding:10px;margin:4px;max-width:100%}
-    button{background:#eee;color:#111;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;margin:4px}
-    button.secondary{background:#303036;color:#eee}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;border-bottom:1px solid #38383d;vertical-align:top}
-    .muted{color:#aaa}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.tag{padding:4px 8px;border-radius:20px;background:#303036}
-    a{color:#ddd}.danger{background:#4b2222;color:white}
-    @media (max-width:700pxtd,th{padding:6px}}
-    </style></head><body><main>"""
-        + body
-        + "</main></body></html>"
+    head = 
+        '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>Админ-панель</title><style>"
+        "*{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif}"
+        "main{max-width:1100px;margin:35px auto;padding:0 16px}h1{font-size:26px}h2{font-size:19px;margin-top:30px}"
+        ".card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:16px;margin:12px 0}"
+        "input,select{background:#111114;color:#eee;border:1px solid #45454b;border-radius:8px;padding:10px;margin:4px;max-width:100%}"
+        "button{background:#eee;color:#111;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;margin:4px}"
+        "button.secondary{background:#303036;color:#eee}table{width:100%;border-collapse:collapse}"
+        "td,th{text-align:left;padding:9px;border-bottom:1px solid #38383d;vertical-align:top}"
+        ".muted{color:#aaa}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}"
+        ".tag{padding:4px 8px;border-radius:20px;background:#303036}a{color:#ddd}.danger{background:#4b2222;color:white}"
+        "@media(max-width:700pxtd,th{padding:6px}}"
+        "</style></head><body><main>"
     )
+    return head + body + "</main></body></html>"
 
 
 async def run_bot():
