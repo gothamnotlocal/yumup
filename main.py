@@ -1,18 +1,20 @@
 import asyncio
-import hashlib
-import hmac
 import html
 import json
 import logging
 import os
+import re
+import secrets
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Optional
-from urllib.parse import parse_qsl
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -20,48 +22,38 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
-    WebAppInfo,
 )
-from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from starlette.status import HTTP_303_SEE_OTHER
 import uvicorn
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("yumup_shop")
+logger = logging.getLogger("shop")
 
-# --- Конфигурация ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
 ADMIN_IDS = {
     int(x.strip())
     for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
-ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
-DB_PATH = os.getenv("DB_PATH", "data/shop.db").strip()
-HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8000"))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "change-this-password")
+ADMIN_HOST = os.getenv("ADMIN_HOST", "0.0.0.0")
+ADMIN_PORT = int(os.getenv("PORT") or os.getenv("ADMIN_PORT") or "8080")
+DB_PATH = os.getenv("DB_PATH", "shop.sqlite3")
 
 if not BOT_TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN")
-
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-router = Router()
-dp.include_router(router)
+    raise RuntimeError("Укажи BOT_TOKEN в .env")
+if ADMIN_PASSWORD == "change-this-password":
+    logger.warning("ВНИМАНИЕ: поменяй ADMIN_PASSWORD перед публикацией!")
 
 
-def is_admin(user_id: Optional[int]) -> bool:
-    return bool(user_id and user_id in ADMIN_IDS)
-
-
-# --- База данных ---
 @contextmanager
-def get_db():
+def db():
     folder = os.path.dirname(DB_PATH)
     if folder:
         os.makedirs(folder, exist_ok=True)
@@ -69,7 +61,6 @@ def get_db():
     con.row_factory = sqlite3.Row
     try:
         con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA foreign_keys=ON;")
         yield con
         con.commit()
     except Exception:
@@ -79,419 +70,470 @@ def get_db():
         con.close()
 
 
-def init_db() -> None:
-    with get_db() as c:
+def init_db():
+    with db() as c:
         c.execute(
             """
-            CREATE TABLE IF NOT EXISTS products (
+            CREATE TABLE IF NOT EXISTS products(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category TEXT NOT NULL DEFAULT 'Активация Gram',
+                category TEXT NOT NULL,
                 name TEXT NOT NULL,
-                stars_price INTEGER NOT NULL CHECK(stars_price > 0),
-                description TEXT NOT NULL DEFAULT '',
+                price TEXT NOT NULL,
                 active INTEGER NOT NULL DEFAULT 1
             )
             """
         )
         c.execute(
             """
-            CREATE TABLE IF NOT EXISTS orders (
+            CREATE TABLE IF NOT EXISTS orders(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
-                username TEXT NOT NULL DEFAULT '',
-                full_name TEXT NOT NULL DEFAULT '',
-                product_id INTEGER NOT NULL,
-                product_name TEXT NOT NULL,
-                stars_amount INTEGER NOT NULL,
-                details TEXT NOT NULL DEFAULT '',
-                telegram_payment_charge_id TEXT NOT NULL UNIQUE,
-                status TEXT NOT NULL DEFAULT 'PAID',
+                username TEXT,
+                full_name TEXT,
+                category TEXT,
+                product TEXT,
+                price TEXT,
+                details TEXT,
+                stars_amount INTEGER NOT NULL DEFAULT 0,
+                telegram_payment_charge_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'Новая',
                 created_at TEXT NOT NULL
             )
             """
         )
-        count = c.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()["cnt"]
+        # Мягкая миграция, если таблица orders уже существовала без новых колонок
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
+        if "stars_amount" not in cols:
+            c.execute("ALTER TABLE orders ADD COLUMN stars_amount INTEGER NOT NULL DEFAULT 0")
+        if "telegram_payment_charge_id" not in cols:
+            c.execute(
+                "ALTER TABLE orders ADD COLUMN telegram_payment_charge_id TEXT NOT NULL DEFAULT ''"
+            )
+
+        count = c.execute("SELECT COUNT(*) FROM products").fetchone()[0]
         if count == 0:
-            c.executemany(
-                """
-                INSERT INTO products (category, name, stars_price, description, active)
-                VALUES (?, ?, ?, ?, 1)
-                """,
-                [
-                    ("Активация Gram", "Активация Gram", 25, "Быстрая активация после оплаты"),
-                    ("Digital", "VIP Pass", 50, "Доступ к закрытым материалам"),
-                    ("Digital", "Pro Pack", 100, "Расширенный набор функций"),
-                ],
-            )
-
-
-def get_active_product(product_id: int) -> Optional[dict]:
-    with get_db() as c:
-        row = c.execute(
-            "SELECT * FROM products WHERE id = ? AND active = 1", (product_id,)
-        ).fetchone()
-        return dict(row) if row else None
-
-
-def get_product_any(product_id: int) -> Optional[dict]:
-    with get_db() as c:
-        row = c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-        return dict(row) if row else None
-
-
-def record_paid_order(
-    user_id: int,
-    username: str,
-    full_name: str,
-    product_id: int,
-    product_name: str,
-    stars_amount: int,
-    details: str,
-    charge_id: str,
-) -> tuple[int, bool]:
-    now = datetime.now(timezone.utc).isoformat()
-    with get_db() as c:
-        existing = c.execute(
-            "SELECT id FROM orders WHERE telegram_payment_charge_id = ?",
-            (charge_id,),
-        ).fetchone()
-        if existing:
-            return int(existing["id"]), False
-
-        cur = c.execute(
-            """
-            INSERT INTO orders (
-                user_id, username, full_name, product_id, product_name,
-                stars_amount, details, telegram_payment_charge_id, status, created_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PAID', ?)
-            """,
-            (
-                user_id,
-                username,
-                full_name,
-                product_id,
-                product_name,
-                stars_amount,
-                details,
-                charge_id,
-                now,
-            ),
-        )
-        return int(cur.lastrowid), True
-
-
-def set_order_status(order_id: int, status: str) -> Optional[dict]:
-    with get_db() as c:
-        cur = c.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
-        if cur.rowcount == 0:
-            return None
-        row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-        return dict(row) if row else None
-
-
-def get_order_by_id(order_id: int) -> Optional[dict]:
-    with get_db() as c:
-        row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-        return dict(row) if row else None
-
-
-async def notify_admins(text: str) -> None:
-    for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(admin_id, text, parse_mode="HTML")
-        except Exception as exc:
-            logger.warning("Не удалось уведомить админа %s: %s", admin_id, exc)
-
-
-# --- Проверка initData ---
-def verify_init_data(init_data: str, bot_token: str) -> Optional[dict]:
-    if not init_data:
-        return None
-    params = dict(parse_qsl(init_data, keep_blank_values=True))
-    received_hash = params.pop("hash", None)
-    if not received_hash:
-        return None
-
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
-    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-    calculated_hash = hmac.new(
-        secret_key, data_check_string.encode(), hashlib.sha256
-    ).hexdigest()
-
-    if not hmac.compare_digest(calculated_hash, received_hash):
-        return None
-
-    if "user" in params:
-        try:
-            params["user_data"] = json.loads(params["user"])
-        except json.JSONDecodeError:
-            return None
-    return params
-
-
-def authorize_admin_request(
-    x_admin_key: Optional[str], x_init_data: Optional[str], query_key: Optional[str]
-) -> None:
-    provided_key = (x_admin_key or query_key or "").strip()
-    if ADMIN_API_KEY and provided_key and hmac.compare_digest(provided_key, ADMIN_API_KEY):
-        return
-
-    if x_init_data:
-        verified = verify_init_data(x_init_data, BOT_TOKEN)
-        if verified and "user_data" in verified:
-            uid = int(verified["user_data"].get("id", 0))
-            if is_admin(uid):
-                return
-
-    raise HTTPException(status_code=403, detail="Доступ запрещён")
-
-
-# --- Оплата Stars ---
-async def send_stars_invoice(chat_id: int, product_id: int, details: str = "") -> None:
-    product = get_active_product(product_id)
-    if not product:
-        raise ValueError("Товар не найден или выключен")
-
-    clean_details = details.strip() or "Без комментария"
-    payload = json.dumps(
-        {"product_id": product["id"], "details": clean_details[:200]},
-        separators=(",", ":"),
-    )
-    prices = [LabeledPrice(label=product["name"][:64], amount=int(product["stars_price"]))]
-
-    await bot.send_invoice(
-        chat_id=chat_id,
-        title=product["name"][:32],
-        description=(product["description"] or product["name"])[:255],
-        payload=payload,
-        currency="XTR",
-        prices=prices,
-    )
-
-
-def categories_keyboard() -> InlineKeyboardMarkup:
-    with get_db() as c:
-        cats = [
-            r["category"]
-            for r in c.execute(
-                "SELECT DISTINCT category FROM products WHERE active = 1 ORDER BY id"
-            ).fetchall()
-        ]
-    rows = [
-        [InlineKeyboardButton(text=cat, callback_data=f"cat:{cat}")] for cat in cats
-    ]
-    if WEBAPP_URL:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="Открыть Mini App", web_app=WebAppInfo(url=WEBAPP_URL)
-                )
+            seed = [
+                ("Номера", "🇺🇸 США", "60 звёзд"),
+                ("Номера", "🇬🇧 Великобритания", "70 звёзд"),
+                ("Номера", "🇮🇩 Индонезия", "35 звёзд"),
+                ("Номера", "🇰🇿 Казахстан", "50 звёзд"),
+                ("Почты", "Gmail", "40 звёзд"),
+                ("Почты", "Outlook", "30 звёзд"),
+                ("Почты", "Yandex", "35 звёзд"),
+                ("Почты", "Proton", "45 звёзд"),
+                ("Мессенджеры", "Telegram", "20 звёзд"),
+                ("Мессенджеры", "WhatsApp", "25 звёзд"),
+                ("Мессенджеры", "Viber", "20 звёзд"),
+                ("Мессенджеры", "Signal", "30 звёзд"),
+                ("Активация Gram", "Активация Gram", "25 звёзд"),
             ]
-        )
+            c.executemany(
+                "INSERT INTO products(category, name, price) VALUES(?, ?, ?)", seed
+            )
+
+
+def parse_stars_price(price_text: str) -> Optional[int]:
+    m = re.search(r"(\d+)", price_text or "")
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+class OrderForm(StatesGroup):
+    details = State()
+
+
+def kb_categories():
+    with db() as c:
+        cats = [
+            r[0]
+            for r in c.execute(
+                "SELECT DISTINCT category FROM products WHERE active=1 ORDER BY id"
+            )
+        ]
+    rows = [[InlineKeyboardButton(text=x, callback_data="cat:" + x)] for x in cats]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    kb = categories_keyboard()
-    await message.answer("Выбери категорию:", reply_markup=kb)
-
-
-@router.callback_query(F.data == "back:cats")
-async def cb_back_cats(callback: CallbackQuery) -> None:
-    if not callback.message:
-        return
-    await callback.message.edit_text("Выбери категорию:", reply_markup=categories_keyboard())
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("cat:"))
-async def cb_select_category(callback: CallbackQuery) -> None:
-    if not callback.message:
-        return
-    cat = callback.data.split(":", 1)[1]
-    with get_db() as c:
-        items = c.execute(
-            "SELECT id, name, stars_price FROM products WHERE active = 1 AND category = ? ORDER BY id",
-            (cat,),
+def kb_products(category: str):
+    with db() as c:
+        rows = c.execute(
+            "SELECT id, name, price FROM products WHERE category=? AND active=1 ORDER BY id",
+            (category,),
         ).fetchall()
+    buttons = [
+        [
+            InlineKeyboardButton(
+                text=f"{r['name']} — {r['price']}", callback_data=f"prod:{r['id']}"
+            )
+        ]
+        for r in rows
+    ]
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
+
+bot = Bot(BOT_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+
+async def notify_admins_order(
+    order_id: int,
+    user,
+    category: str,
+    product_name: str,
+    price: str,
+    details: str,
+    paid_stars: int = 0,
+    charge_id: str = "",
+):
+    if not ADMIN_IDS:
+        logger.warning(
+            "ADMIN_IDS не настроен. Заказ №%s сохранён в базе, уведомление не отправлено.",
+            order_id,
+        )
+        return
+
+    who = f"@{user.username}" if user.username else "username не указан"
+    pay_line = (
+        f"\nОплата: <b>{paid_stars} ⭐ (XTR)</b>\nCharge ID: <code>{html.escape(charge_id)}</code>"
+        if paid_stars > 0
+        else "\nОплата: <b>Заявка без списания</b>"
+    )
+    msg = (
+        f"🛒 <b>Новая заявка №{order_id}</b>\n"
+        f"Товар: {html.escape(product_name)}\n"
+        f"Категория: {html.escape(category)}\n"
+        f"Цена: {html.escape(price)}\n"
+        f"Клиент: {html.escape(user.full_name)} ({who})\n"
+        f"ID: <code>{user.id}</code>\n"
+        f"Комментарий: {html.escape(details[:1500])}"
+        f"{pay_line}\n\n"
+        f"<a href='tg://user?id={user.id}'>Написать клиенту</a>"
+    )
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, msg, parse_mode="HTML")
+        except Exception as e:
+            logger.warning("Не удалось отправить уведомление админу %s: %s", aid, e)
+
+
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "Добро пожаловать! Выбери категорию товара.\n\n"
+        "После выбора оформишь заявку или оплатишь звёздами, а менеджер свяжется с тобой в личных сообщениях.",
+        reply_markup=kb_categories(),
+    )
+
+
+@dp.message(Command("myid"))
+async def myid(message: Message):
+    await message.answer(
+        f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML"
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_link(message: Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return await message.answer("Нет доступа.")
+    await message.answer(
+        "Админ-панель доступна по адресу сайта, на котором запущен бот. Открой URL панели из настроек хостинга."
+    )
+
+
+@dp.callback_query(F.data == "home")
+async def home(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text("Выбери категорию:", reply_markup=kb_categories())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("cat:"))
+async def category(call: CallbackQuery):
+    cat = call.data[4:]
+    await call.message.edit_text(
+        f"Категория: {html.escape(cat)}\nВыбери позицию:",
+        reply_markup=kb_products(cat),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("prod:"))
+async def product(call: CallbackQuery, state: FSMContext):
+    pid = int(call.data.split(":")[1])
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+    if not p:
+        await call.answer("Эта позиция сейчас недоступна.", show_alert=True)
+        return
+    await state.update_data(product_id=pid)
+    await state.set_state(OrderForm.details)
+    await call.message.answer(
+        f"Вы выбрали: <b>{html.escape(p['name'])}</b>\n"
+        f"Цена: <b>{html.escape(p['price'])}</b>\n\n"
+        "Напиши одним сообщением, что нужно учесть в заказе. Если дополнительных пожеланий нет, напиши «Без комментария».",
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@dp.message(OrderForm.details)
+async def create_order_choice(message: Message, state: FSMContext):
+    data = await state.get_data()
+    pid = data.get("product_id")
+    details = (message.text or "").strip()[:1500] or "Без комментария"
+
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+    if not p:
+        await state.clear()
+        return await message.answer(
+            "Позиция уже недоступна. Нажми /start и выбери другую."
+        )
+
+    await state.clear()
+    stars = parse_stars_price(p["price"])
     rows = [
         [
             InlineKeyboardButton(
-                text=f"{item['name']} — {item['stars_price']} звёзд",
-                callback_data=f"buy:{item['id']}",
+                text="📩 Отправить заявку (без оплаты)",
+                callback_data=f"req:{p['id']}",
             )
         ]
-        for item in items
     ]
-    rows.append([InlineKeyboardButton(text="← Назад", callback_data="back:cats")])
-    await callback.message.edit_text(
-        f"Категория: <b>{html.escape(cat)}</b>\nВыбери позицию:",
+    if stars:
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    text=f"⭐ Оплатить {stars} звёзд",
+                    callback_data=f"paystars:{p['id']}",
+                )
+            ],
+        )
+
+    # Сохраняем черновик комментария в памяти пользователя через временную таблицу/словарь
+    pending_details[message.from_user.id] = details
+    await message.answer(
+        f"Позиция: <b>{html.escape(p['name'])}</b> ({html.escape(p['price'])})\n"
+        f"Комментарий: <i>{html.escape(details)}</i>\n\n"
+        "Выбери способ оформления:",
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
-    await callback.answer()
 
 
-@router.callback_query(F.data.startswith("buy:"))
-async def cb_buy_product(callback: CallbackQuery) -> None:
-    if not callback.message:
-        return
-    try:
-        product_id = int(callback.data.split(":", 1)[1])
-        product = get_active_product(product_id)
-        if not product:
-            await callback.answer("Товар недоступен", show_alert=True)
+pending_details: dict[int, str] = {}
+
+
+@dp.callback_query(F.data.startswith("req:"))
+async def submit_unpaid_request(call: CallbackQuery):
+    pid = int(call.data.split(":")[1])
+    u = call.from_user
+    details = pending_details.pop(u.id, "Без комментария")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        if not p:
+            await call.answer("Позиция уже недоступна.", show_alert=True)
             return
-
-        await send_stars_invoice(
-            chat_id=callback.message.chat.id,
-            product_id=product_id,
-            details="Без комментария",
+        cur = c.execute(
+            """
+            INSERT INTO orders(user_id, username, full_name, category, product, price, details, status, created_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, 'Новая', ?)
+            """,
+            (u.id, u.username or "", u.full_name, p["category"], p["name"], p["price"], details, now_str),
         )
-        await callback.message.answer(
-            f"Вы выбрали: <b>{html.escape(product['name'])}</b>\n"
-            f"Цена: <b>{product['stars_price']} звёзд</b>\n\n"
-            f"Счёт на оплату отправлен выше. Если нужно указать пожелания — открой Mini App и напиши комментарий перед покупкой.",
-            parse_mode="HTML",
-        )
-        await callback.answer()
-    except Exception as exc:
-        logger.warning("Ошибка покупки: %s", exc)
-        await callback.answer("Не удалось выставить счёт", show_alert=True)
+        order_id = cur.lastrowid
+
+    await call.message.answer(
+        f"✅ Заявка №{order_id} создана. Менеджер свяжется с тобой в личке."
+    )
+    await notify_admins_order(
+        order_id=order_id,
+        user=u,
+        category=p["category"],
+        product_name=p["name"],
+        price=p["price"],
+        details=details,
+    )
+    await call.answer()
 
 
-@router.message(Command("admin"))
-async def cmd_admin(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        await message.answer("Нет доступа.")
+@dp.callback_query(F.data.startswith("paystars:"))
+async def start_stars_payment(call: CallbackQuery):
+    pid = int(call.data.split(":")[1])
+    u = call.from_user
+    details = pending_details.get(u.id, "Без комментария")
+
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+    if not p:
+        await call.answer("Позиция недоступна.", show_alert=True)
         return
 
-    with get_db() as c:
-        stats = c.execute(
-            """
-            SELECT
-                COUNT(*) AS orders_count,
-                COALESCE(SUM(CASE WHEN status != 'REFUNDED' THEN stars_amount ELSE 0 END), 0) AS net_stars
-            FROM orders
-            """
-        ).fetchone()
-        orders = c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 10").fetchall()
+    stars = parse_stars_price(p["price"])
+    if not stars:
+        await call.answer("Для этой позиции не указана цена в звёздах.", show_alert=True)
+        return
 
-    lines = [
-        "<b>Админ-панель YumUp</b>",
-        f"Заказов: <b>{stats['orders_count']}</b> | Чистые звёзды: <b>{stats['net_stars']} ⭐</b>",
-        "",
-        "<b>Последние заказы:</b>",
-    ]
-    for o in orders:
-        lines.append(
-            f"#{o['id']} | <code>{o['status']}</code> | <b>{o['stars_amount']} ⭐</b> | "
-            f"{html.escape(o['product_name'])} | ID <code>{o['user_id']}</code>"
-        )
-
-    kb = None
-    if WEBAPP_URL:
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="Открыть веб-админку",
-                        web_app=WebAppInfo(url=f"{WEBAPP_URL}/admin-ui"),
-                    )
-                ]
-            ]
-        )
-    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=kb)
+    payload = json.dumps(
+        {"product_id": p["id"], "details": details[:200]}, separators=(",", ":")
+    )
+    await bot.send_invoice(
+        chat_id=call.message.chat.id,
+        title=p["name"][:32],
+        description=f"{p['category']} — {p['name']}"[:255],
+        payload=payload,
+        currency="XTR",
+        prices=[LabeledPrice(label=p["name"][:64], amount=stars)],
+    )
+    await call.answer("Счёт на оплату звёздами отправлен")
 
 
-@router.pre_checkout_query()
-async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
+@dp.pre_checkout_query()
+async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
     try:
         payload = json.loads(pre_checkout_query.invoice_payload)
-        product_id = int(payload["product_id"])
-        product = get_active_product(product_id)
-
-        if (
-            not product
-            or pre_checkout_query.currency != "XTR"
-            or int(pre_checkout_query.total_amount) != int(product["stars_price"])
-        ):
+        pid = int(payload.get("product_id", 0))
+        with db() as c:
+            p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        expected = parse_stars_price(p["price"]) if p else None
+        if not p or not expected or int(pre_checkout_query.total_amount) != expected:
             await pre_checkout_query.answer(
                 ok=False, error_message="Товар недоступен или цена изменилась."
             )
             return
-
         await pre_checkout_query.answer(ok=True)
     except Exception as exc:
         logger.exception("Ошибка pre_checkout_query: %s", exc)
-        await pre_checkout_query.answer(ok=False, error_message="Ошибка проверки счёта.")
+        await pre_checkout_query.answer(ok=False, error_message="Ошибка проверки платежа.")
 
 
-@router.message(F.successful_payment)
-async def on_successful_payment(message: Message) -> None:
+@dp.message(F.successful_payment)
+async def on_successful_payment(message: Message):
     sp = message.successful_payment
-    if not sp or not message.from_user:
+    u = message.from_user
+    if not sp or not u:
         return
 
     try:
         payload = json.loads(sp.invoice_payload)
-        product_id = int(payload.get("product_id", 0))
+        pid = int(payload.get("product_id", 0))
         details = str(payload.get("details", "Без комментария"))
     except Exception:
-        product_id = 0
+        pid = 0
         details = "Без комментария"
 
-    product = get_product_any(product_id)
-    product_name = product["name"] if product else f"Item #{product_id}"
+    pending_details.pop(u.id, None)
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-    order_id, is_new = record_paid_order(
-        user_id=message.from_user.id,
-        username=message.from_user.username or "",
-        full_name=message.from_user.full_name or "",
-        product_id=product_id,
-        product_name=product_name,
-        stars_amount=int(sp.total_amount),
+    with db() as c:
+        dup = c.execute(
+            "SELECT id FROM orders WHERE telegram_payment_charge_id=?",
+            (sp.telegram_payment_charge_id,),
+        ).fetchone()
+        if dup:
+            return
+
+        p = c.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+        cat = p["category"] if p else "Каталог"
+        prod_name = p["name"] if p else f"Позиция #{pid}"
+        price_str = p["price"] if p else f"{sp.total_amount} звёзд"
+
+        cur = c.execute(
+            """
+            INSERT INTO orders(
+                user_id, username, full_name, category, product, price,
+                details, stars_amount, telegram_payment_charge_id, status, created_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'Оплачена (⭐)', ?)
+            """,
+            (
+                u.id,
+                u.username or "",
+                u.full_name,
+                cat,
+                prod_name,
+                price_str,
+                details,
+                int(sp.total_amount),
+                sp.telegram_payment_charge_id,
+                now_str,
+            ),
+        )
+        order_id = cur.lastrowid
+
+    await message.answer(
+        f"✅ Оплата {sp.total_amount} ⭐ прошла! Заявка №{order_id} принята, менеджер свяжется с тобой в личке."
+    )
+    await notify_admins_order(
+        order_id=order_id,
+        user=u,
+        category=cat,
+        product_name=prod_name,
+        price=price_str,
         details=details,
+        paid_stars=int(sp.total_amount),
         charge_id=sp.telegram_payment_charge_id,
     )
 
-    if not is_new:
-        return
 
-    await message.answer(
-        f"Оплата прошла! Заказ <b>#{order_id}</b> (<b>{html.escape(product_name)}</b> — <b>{sp.total_amount} ⭐</b>) принят в работу.",
-        parse_mode="HTML",
+@dp.message()
+async def fallback(message: Message):
+    await message.answer("Нажми /start, чтобы открыть каталог.")
+
+
+security = HTTPBasic()
+
+
+def check_auth(credentials: HTTPBasicCredentials):
+    good_user = secrets.compare_digest(credentials.username.encode(), b"admin")
+    good_pass = secrets.compare_digest(
+        credentials.password.encode(), ADMIN_PASSWORD.encode()
+    )
+    if not (good_user and good_pass):
+        raise HTTPException(
+            status_code=401,
+            detail="Неверный логин или пароль",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return True
+
+
+def page(body: str) -> str:
+    return 
+        """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Админ-панель</title><style>
+    *{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif}
+    main{max-width:1100px;margin:35px auto;padding:0 16px}h1{font-size:26px}h2{font-size:19px;margin-top:30px}
+    .card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:16px;margin:12px 0}
+    input,select{background:#111114;color:#eee;border:1px solid #45454b;border-radius:8px;padding:10px;margin:4px;max-width:100%}
+    button{background:#eee;color:#111;border:0;border-radius:8px;padding:10px 14px;cursor:pointer;margin:4px}
+    button.secondary{background:#303036;color:#eee}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;border-bottom:1px solid #38383d;vertical-align:top}
+    .muted{color:#aaa}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.tag{padding:4px 8px;border-radius:20px;background:#303036}
+    a{color:#ddd}.danger{background:#4b2222;color:white}
+    @media (max-width:700pxtd,th{padding:6px}}
+    </style></head><body><main>"""
+        + body
+        + "</main></body></html>"
     )
 
-    safe_name = html.escape(message.from_user.full_name or "User")
-    safe_user = html.escape(
-        f"@{message.from_user.username}" if message.from_user.username else "no_username"
-    )
-    safe_prod = html.escape(product_name)
-    safe_details = html.escape(details or "Без комментария")
 
-    await notify_admins(
-        f"<b>Новый заказ #{order_id}</b>\n"
-        f"Покупатель: {safe_name} ({safe_user}, ID: <code>{message.from_user.id}</code>)\n"
-        f"Позиция: {safe_prod} — <b>{sp.total_amount} ⭐</b>\n"
-        f"Комментарий: {safe_details}\n"
-        f"Charge ID: <code>{html.escape(sp.telegram_payment_charge_id)}</code>"
-    )
-
-
-# --- Запуск ---
-async def run_bot() -> None:
+async def run_bot():
     while True:
         try:
-            logger.info("Polling бота запущен")
-            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+            await dp.start_polling(bot)
         except asyncio.CancelledError:
             break
         except Exception as exc:
-            logger.exception("Сбой polling бота, рестарт через 5с: %s", exc)
+            logger.exception("Сбой polling бота, повтор через 5с: %s", exc)
             await asyncio.sleep(5)
 
 
@@ -509,640 +551,175 @@ async def lifespan(_: FastAPI):
             pass
 
 
-app = FastAPI(title="YumUp Stars Shop", lifespan=lifespan)
+app = FastAPI(title="Shop Admin", lifespan=lifespan)
 
 
-class InvoiceRequest(BaseModel):
-    init_data: str = Field(..., min_length=1)
-    product_id: int = Field(..., gt=0)
-    details: str = Field(default="", max_length=200)
-
-
-class ProductCreateRequest(BaseModel):
-    category: str = Field(default="Активация Gram", min_length=1, max_length=50)
-    name: str = Field(..., min_length=1, max_length=100)
-    stars_price: int = Field(..., gt=0, le=100000)
-    description: str = Field(default="", max_length=255)
-
-
-class ProductToggleRequest(BaseModel):
-    active: bool
-
-
-class OrderStatusRequest(BaseModel):
-    status: str = Field(..., pattern="^(PAID|DONE|CANCELLED|REFUNDED)$")
-
-
-@app.get("/health")
-async def health() -> dict:
-    return {"status": "ok"}
-
-
-@app.get("/api/products")
-async def api_products() -> dict:
-    with get_db() as c:
-        rows = c.execute(
-            "SELECT id, category, name, stars_price, description FROM products WHERE active = 1 ORDER BY id"
+@app.get("/", response_class=HTMLResponse)
+async def dashboard(
+    request: Request, credentials: HTTPBasicCredentials = Depends(security)
+):
+    check_auth(credentials)
+    with db() as c:
+        products = c.execute(
+            "SELECT * FROM products ORDER BY category, id"
         ).fetchall()
-    return {"products": [dict(r) for r in rows]}
-
-
-@app.post("/api/create-stars-invoice")
-async def api_create_stars_invoice(body: InvoiceRequest) -> JSONResponse:
-    verified = verify_init_data(body.init_data, BOT_TOKEN)
-    if not verified or "user_data" not in verified:
-        raise HTTPException(status_code=401, detail="Невалидный initData")
-
-    user_id = int(verified["user_data"]["id"])
-    product = get_active_product(body.product_id)
-    if not product:
-        raise HTTPException(status_code=404, detail="Товар недоступен")
-
-    try:
-        await send_stars_invoice(
-            chat_id=user_id, product_id=body.product_id, details=body.details
+        orders = c.execute(
+            "SELECT * FROM orders ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+        total = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        stars_sum = (
+            c.execute(
+                "SELECT COALESCE(SUM(stars_amount), 0) FROM orders WHERE status != 'Возвращена'"
+            ).fetchone()[0]
+            or 0
         )
-    except Exception as exc:
-        logger.exception("Ошибка отправки счёта: %s", exc)
-        raise HTTPException(status_code=500, detail="Не удалось выставить счёт")
 
-    return JSONResponse({"ok": True, "message": "Счёт отправлен в чат"})
+    p_rows = "".join(
+        f"<tr><td>{r['id']}</td><td>{html.escape(r['category'])}</td><td>{html.escape(r['name'])}</td>"
+        f"<td>{html.escape(r['price'])}</td><td>{'Вкл.' if r['active'] else 'Выкл.'}</td><td>"
+        f"<form class='row' method='post' action='/product/{r['id']}/edit'>"
+        f"<input name='category' value='{html.escape(r['category'], quote=True)}' required>"
+        f"<input name='name' value='{html.escape(r['name'], quote=True)}' required>"
+        f"<input name='price' value='{html.escape(r['price'], quote=True)}' required>"
+        f"<button>Сохранить</button></form>"
+        f"<form method='post' action='/product/{r['id']}/toggle'><button class='secondary'>Вкл/выкл</button></form>"
+        f"<form method='post' action='/product/{r['id']}/delete' onsubmit='return confirm(\"Удалить позицию?\")'><button class='danger'>Удалить</button></form></td></tr>"
+        for r in products
+    )
+
+    statuses = ["Новая", "Оплачена (⭐)", "В работе", "Выполнена", "Отменена", "Возвращена"]
+    o_rows = "".join(
+        f"<tr><td>#{r['id']}<br><span class='muted'>{html.escape(r['created_at'])}</span></td>"
+        f"<td>{html.escape(r['product'])}<br>{html.escape(r['price'])}"
+        f"{f'<br><span class=\"muted\">⭐ {r[\"stars_amount\"]}</span>' if r['stars_amount'] else ''}</td>"
+        f"<td>{html.escape(r['full_name'] or '')}<br>@{html.escape(r['username'] or '—')}<br>ID: {r['user_id']}</td>"
+        f"<td>{html.escape(r['details'] or '')}"
+        f"{f'<br><span class=\"muted\">Charge: {html.escape(r[\"telegram_payment_charge_id\"])}</span>' if r['telegram_payment_charge_id'] else ''}</td>"
+        f"<td><form method='post' action='/order/{r['id']}/status'>"
+        f"<select name='status'>{''.join(f'<option {\"selected\" if s==r[\"status\"] else \"\"}>{s}</option>' for s in statuses)}</select>"
+        f"<button>Обновить</button></form>"
+        f"{f'<form method=\"post\" action=\"/order/{r[\"id\"]}/refund\"><button class=\"danger\">Вернуть ⭐</button></form>' if r['telegram_payment_charge_id'] and r['status'] != 'Возвращена' else ''}</td></tr>"
+        for r in orders
+    )
+
+    body = (
+        f"<h1>Админ-панель магазина</h1>"
+        f"<p class='muted'>Всего заявок: {total} · Оплачено звёздами: {stars_sum} ⭐. Новые заявки также приходят в Telegram.</p>"
+        f"<section class='card'><h2>Добавить товар</h2><form class='row' method='post' action='/product/add'>"
+        f"<input name='category' placeholder='Категория' required><input name='name' placeholder='Название товара' required>"
+        f"<input name='price' placeholder='Цена, например 50 звёзд' required><button>Добавить</button></form></section>"
+        f"<h2>Каталог и цены</h2><div class='card' style='overflow:auto'><table><tr><th>ID</th><th>Категория</th><th>Товар</th><th>Цена</th><th>Статус</th><th>Управление</th></tr>{p_rows}</table></div>"
+        f"<h2>Последние заявки</h2><div class='card' style='overflow:auto'><table><tr><th>Заказ</th><th>Позиция</th><th>Клиент</th><th>Комментарий</th><th>Статус</th></tr>{o_rows}</table></div>"
+    )
+    return HTMLResponse(page(body))
 
 
-@app.get("/api/admin/overview")
-async def api_admin_overview(
-    x_admin_key: Optional[str] = Header(default=None),
-    x_init_data: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None),
-) -> dict:
-    authorize_admin_request(x_admin_key, x_init_data, key)
-    with get_db() as c:
-        stats = c.execute(
-            """
-            SELECT
-                COUNT(*) AS total_orders,
-                SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END) AS paid_orders,
-                SUM(CASE WHEN status = 'DONE' THEN 1 ELSE 0 END) AS done_orders,
-                COALESCE(SUM(CASE WHEN status != 'REFUNDED' THEN stars_amount ELSE 0 END), 0) AS net_stars
-            FROM orders
-            """
-        ).fetchone()
-        products = [
-            dict(r) for r in c.execute("SELECT * FROM products ORDER BY id DESC").fetchall()
-        ]
-        orders = [
-            dict(r) for r in c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 100").fetchall()
-        ]
-    return {"stats": dict(stats), "products": products, "orders": orders}
-
-
-@app.post("/api/admin/products")
-async def api_admin_add_product(
-    body: ProductCreateRequest,
-    x_admin_key: Optional[str] = Header(default=None),
-    x_init_data: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None),
-) -> dict:
-    authorize_admin_request(x_admin_key, x_init_data, key)
-    with get_db() as c:
-        cur = c.execute(
-            """
-            INSERT INTO products (category, name, stars_price, description, active)
-            VALUES (?, ?, ?, ?, 1)
-            """,
-            (body.category.strip(), body.name.strip(), body.stars_price, body.description.strip()),
+@app.post("/product/add")
+async def add_product(
+    category: str = Form(...),
+    name: str = Form(...),
+    price: str = Form(...),
+    credentials: HTTPBasicCredentials = Depends(security),
+):
+    check_auth(credentials)
+    with db() as c:
+        c.execute(
+            "INSERT INTO products(category, name, price) VALUES(?, ?, ?)",
+            (category.strip(), name.strip(), price.strip()),
         )
-        row = c.execute("SELECT * FROM products WHERE id = ?", (cur.lastrowid,)).fetchone()
-    return {"ok": True, "product": dict(row)}
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
 
 
-@app.patch("/api/admin/products/{product_id}")
-async def api_admin_toggle_product(
-    product_id: int,
-    body: ProductToggleRequest,
-    x_admin_key: Optional[str] = Header(default=None),
-    x_init_data: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None),
-) -> dict:
-    authorize_admin_request(x_admin_key, x_init_data, key)
-    with get_db() as c:
-        cur = c.execute(
-            "UPDATE products SET active = ? WHERE id = ?",
-            (1 if body.active else 0, product_id),
+@app.post("/product/{pid}/edit")
+async def edit_product(
+    pid: int,
+    category: str = Form(...),
+    name: str = Form(...),
+    price: str = Form(...),
+    credentials: HTTPBasicCredentials = Depends(security),
+):
+    check_auth(credentials)
+    with db() as c:
+        c.execute(
+            "UPDATE products SET category=?, name=?, price=? WHERE id=?",
+            (category.strip(), name.strip(), price.strip(), pid),
         )
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Товар не найден")
-        row = c.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-    return {"ok": True, "product": dict(row)}
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
 
 
-@app.patch("/api/admin/orders/{order_id}/status")
-async def api_admin_order_status(
-    order_id: int,
-    body: OrderStatusRequest,
-    x_admin_key: Optional[str] = Header(default=None),
-    x_init_data: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None),
-) -> dict:
-    authorize_admin_request(x_admin_key, x_init_data, key)
-    updated = set_order_status(order_id, body.status)
-    if not updated:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    return {"ok": True, "order": updated}
+@app.post("/product/{pid}/toggle")
+async def toggle_product(
+    pid: int, credentials: HTTPBasicCredentials = Depends(security)
+):
+    check_auth(credentials)
+    with db() as c:
+        c.execute("UPDATE products SET active=1-active WHERE id=?", (pid,))
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
 
 
-@app.post("/api/admin/orders/{order_id}/refund")
-async def api_admin_refund_order(
-    order_id: int,
-    x_admin_key: Optional[str] = Header(default=None),
-    x_init_data: Optional[str] = Header(default=None),
-    key: Optional[str] = Query(default=None),
-) -> dict:
-    authorize_admin_request(x_admin_key, x_init_data, key)
-    order = get_order_by_id(order_id)
+@app.post("/product/{pid}/delete")
+async def delete_product(
+    pid: int, credentials: HTTPBasicCredentials = Depends(security)
+):
+    check_auth(credentials)
+    with db() as c:
+        c.execute("DELETE FROM products WHERE id=?", (pid,))
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+
+
+@app.post("/order/{oid}/status")
+async def order_status(
+    oid: int,
+    status: str = Form(...),
+    credentials: HTTPBasicCredentials = Depends(security),
+):
+    check_auth(credentials)
+    allowed = {"Новая", "Оплачена (⭐)", "В работе", "Выполнена", "Отменена", "Возвращена"}
+    if status not in allowed:
+        raise HTTPException(400, "Недопустимый статус")
+    with db() as c:
+        c.execute("UPDATE orders SET status=? WHERE id=?", (status, oid))
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
+
+
+@app.post("/order/{oid}/refund")
+async def refund_order(
+    oid: int, credentials: HTTPBasicCredentials = Depends(security)
+):
+    check_auth(credentials)
+    with db() as c:
+        order = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
     if not order:
-        raise HTTPException(status_code=404, detail="Заказ не найден")
-    if order["status"] == "REFUNDED":
-        return {"ok": True, "order": order, "message": "Уже возвращён"}
+        raise HTTPException(404, "Заказ не найден")
     if not order["telegram_payment_charge_id"]:
-        raise HTTPException(status_code=400, detail="Нет charge_id для возврата")
+        raise HTTPException(400, "Заказ не оплачен через Telegram Stars")
 
     ok = await bot.refund_star_payment(
         user_id=int(order["user_id"]),
         telegram_payment_charge_id=str(order["telegram_payment_charge_id"]),
     )
     if not ok:
-        raise HTTPException(status_code=502, detail="Telegram отклонил возврат звёзд")
+        raise HTTPException(502, "Telegram отклонил возврат звёзд")
 
-    updated = set_order_status(order_id, "REFUNDED")
+    with db() as c:
+        c.execute("UPDATE orders SET status='Возвращена' WHERE id=?", (oid,))
     try:
         await bot.send_message(
             chat_id=int(order["user_id"]),
-            text=f"Возврат <b>{order['stars_amount']} ⭐</b> по заказу <b>#{order_id}</b> выполнен.",
+            text=f"Возврат <b>{order['stars_amount']} ⭐</b> по заявке №{oid} выполнен.",
             parse_mode="HTML",
         )
     except Exception:
         pass
-    return {"ok": True, "order": updated, "message": "Звёзды возвращены"}
+    return RedirectResponse("/", status_code=HTTP_303_SEE_OTHER)
 
 
-@app.get("/", response_class=HTMLResponse)
-async def storefront_page(_: Request) -> str:
-    return """<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YumUp — Магазин</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    :root {
-      --bg: #0e1015;
-      --card: #171a22;
-      --card-2: #1e232e;
-      --border: #2a303f;
-      --text: #f5f7fb;
-      --muted: #9aa3b2;
-      --accent: #3b82f6;
-      --gold: #fbbf24;
-    }
-    * { box-sizing: border-box; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      margin: 0;
-      padding: 16px;
-      background: var(--bg);
-      color: var(--text);
-    }
-    .header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 14px;
-    }
-    .title { font-size: 20px; font-weight: 700; margin: 0; }
-    .badge {
-      background: rgba(251, 191, 36, 0.14);
-      color: var(--gold);
-      border: 1px solid rgba(251, 191, 36, 0.35);
-      padding: 5px 10px;
-      border-radius: 999px;
-      font-size: 13px;
-      font-weight: 600;
-    }
-    .cats {
-      display: flex;
-      gap: 8px;
-      overflow-x: auto;
-      padding-bottom: 6px;
-      margin-bottom: 12px;
-    }
-    .cat-btn {
-      background: var(--card);
-      color: var(--muted);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 7px 14px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .cat-btn.active {
-      background: var(--accent);
-      color: #fff;
-      border-color: var(--accent);
-    }
-    .input {
-      width: 100%;
-      padding: 12px 14px;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      background: var(--card);
-      color: var(--text);
-      font-size: 14px;
-      margin-bottom: 14px;
-      outline: none;
-    }
-    .input:focus { border-color: var(--accent); }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 14px;
-      margin-bottom: 12px;
-    }
-    .top {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 12px;
-    }
-    .name { font-size: 16px; font-weight: 700; }
-    .desc { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .price {
-      background: var(--card-2);
-      color: var(--gold);
-      padding: 6px 10px;
-      border-radius: 10px;
-      font-weight: 700;
-      font-size: 14px;
-      white-space: nowrap;
-    }
-    .buy-btn {
-      margin-top: 12px;
-      width: 100%;
-      padding: 11px 14px;
-      border: 0;
-      border-radius: 12px;
-      background: var(--accent);
-      color: #fff;
-      font-size: 14px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .buy-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .status {
-      color: var(--muted);
-      font-size: 13px;
-      margin-top: 8px;
-      min-height: 18px;
-    }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <h1 class="title">Каталог</h1>
-    <div class="badge">Оплата в ⭐</div>
-  </div>
-
-  <div class="cats" id="cats"></div>
-
-  <input
-    id="details"
-    class="input"
-    type="text"
-    maxlength="200"
-    placeholder="Напиши пожелания к заказу или «Без комментария»"
-  />
-
-  <div id="list">Загрузка...</div>
-  <div id="status" class="status"></div>
-
-  <script>
-    const tg = window.Telegram.WebApp;
-    tg.ready();
-    tg.expand();
-
-    let allProducts = [];
-    let activeCategory = "Все";
-
-    const catsEl = document.getElementById("cats");
-    const listEl = document.getElementById("list");
-    const statusEl = document.getElementById("status");
-    const detailsEl = document.getElementById("details");
-
-    function renderCats() {
-      const unique = ["Все", ...new Set(allProducts.map(p => p.category || "Другое"))];
-      catsEl.innerHTML = "";
-      for (const cat of unique) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "cat-btn" + (cat === activeCategory ? " active" : "");
-        btn.textContent = cat;
-        btn.addEventListener("click", () => {
-          activeCategory = cat;
-          renderCats();
-          renderProducts();
-        });
-        catsEl.appendChild(btn);
-      }
-    }
-
-    async function buy(productId, btn) {
-      if (!tg.initData) {
-        statusEl.textContent = "Открой магазин внутри Telegram.";
-        return;
-      }
-      btn.disabled = true;
-      statusEl.textContent = "Отправляем счёт в чат...";
-      const comment = detailsEl.value.trim() || "Без комментария";
-      try {
-        const res = await fetch("/api/create-stars-invoice", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            init_data: tg.initData,
-            product_id: productId,
-            details: comment
-          })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          statusEl.textContent = data.detail || "Ошибка создания счёта";
-          btn.disabled = false;
-          return;
-        }
-        statusEl.textContent = data.message;
-        tg.close();
-      } catch (_) {
-        statusEl.textContent = "Ошибка сети";
-        btn.disabled = false;
-      }
-    }
-
-    function renderProducts() {
-      const filtered = activeCategory === "Все"
-        ? allProducts
-        : allProducts.filter(p => (p.category || "Другое") === activeCategory);
-
-      listEl.innerHTML = "";
-      if (!filtered.length) {
-        listEl.innerHTML = '<div class="card desc">В этой категории пока нет позиций.</div>';
-        return;
-      }
-
-      for (const p of filtered) {
-        const card = document.createElement("div");
-        card.className = "card";
-        card.innerHTML = `
-          <div class="top">
-            <div>
-              <div class="name">${p.name}</div>
-              <div class="desc">${p.description || "Категория: " + p.category}</div>
-            </div>
-            <div class="price">${p.stars_price} ⭐</div>
-          </div>
-          <button type="button" class="buy-btn">Купить за ${p.stars_price} ⭐</button>
-        `;
-        card.querySelector("button").addEventListener("click", (e) => buy(p.id, e.currentTarget));
-        listEl.appendChild(card);
-      }
-    }
-
-    async function load() {
-      try {
-        const res = await fetch("/api/products");
-        const data = await res.json();
-        if (!res.ok) {
-          listEl.textContent = data.detail || "Ошибка загрузки";
-          return;
-        }
-        allProducts = data.products || [];
-        renderCats();
-        renderProducts();
-      } catch (_) {
-        listEl.textContent = "Не удалось загрузить каталог";
-      }
-    }
-
-    load();
-  </script>
-</body>
-</html>
-"""
-
-
-@app.get("/admin-ui", response_class=HTMLResponse)
-async def admin_ui_page(_: Request) -> str:
-    return """<!doctype html>
-<html lang="ru">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Админка — YumUp</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <style>
-    body { font-family: system-ui, sans-serif; margin: 16px; background: #0e1015; color: #f5f7fb; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
-    .stat { background: #171a22; border: 1px solid #2a303f; border-radius: 12px; padding: 12px; }
-    .stat .v { font-size: 20px; font-weight: 700; color: #fbbf24; }
-    .card { background: #171a22; border: 1px solid #2a303f; border-radius: 14px; padding: 14px; margin-bottom: 14px; }
-    input, select, button { padding: 9px 11px; border-radius: 10px; border: 1px solid #2a303f; background: #10131a; color: #fff; }
-    button { background: #3b82f6; border: 0; font-weight: 600; cursor: pointer; }
-    button.warn { background: #b45309; }
-    button.gray { background: #374151; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
-    .item { border-top: 1px solid #2a303f; padding: 10px 0; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .muted { color: #9aa3b2; font-size: 13px; }
-  </style>
-</head>
-<body>
-  <h2>Админка YumUp</h2>
-
-  <div class="card">
-    <div class="row">
-      <input id="apiKey" type="password" placeholder="ADMIN_API_KEY (если открыто не из Mini App админа)" style="flex:1; min-width:220px;" />
-      <button id="refreshBtn" type="button">Обновить</button>
-    </div>
-    <div id="msg" class="muted"></div>
-  </div>
-
-  <div class="grid" id="stats"></div>
-
-  <div class="card">
-    <h3>Добавить позицию</h3>
-    <div class="row">
-      <input id="pCat" type="text" value="Активация Gram" placeholder="Категория" style="width:160px;" />
-      <input id="pName" type="text" placeholder="Название" style="flex:1; min-width:150px;" />
-      <input id="pPrice" type="number" min="1" placeholder="Звёзд" style="width:100px;" />
-      <input id="pDesc" type="text" placeholder="Описание" style="flex:1; min-width:160px;" />
-      <button id="addProdBtn" type="button">Добавить</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h3>Позиции</h3>
-    <div id="products"></div>
-  </div>
-
-  <div class="card">
-    <h3>Заказы</h3>
-    <div id="orders"></div>
-  </div>
-
-  <script>
-    const tg = window.Telegram.WebApp;
-    tg.ready();
-
-    const apiKeyInput = document.getElementById("apiKey");
-    const msgEl = document.getElementById("msg");
-
-    function headers() {
-      const h = { "Content-Type": "application/json" };
-      if (tg.initData) h["x-init-data"] = tg.initData;
-      if (apiKeyInput.value.trim()) h["x-admin-key"] = apiKeyInput.value.trim();
-      return h;
-    }
-
-    async function loadAll() {
-      msgEl.textContent = "Загрузка...";
-      const res = await fetch("/api/admin/overview", { headers: headers() });
-      const data = await res.json();
-      if (!res.ok) {
-        msgEl.textContent = data.detail || "Ошибка доступа";
-        return;
-      }
-      msgEl.textContent = "Данные актуальны";
-
-      const s = data.stats;
-      document.getElementById("stats").innerHTML = `
-        <div class="stat"><div class="muted">Всего заказов</div><div class="v">${s.total_orders || 0}</div></div>
-        <div class="stat"><div class="muted">Оплачено (PAID)</div><div class="v">${s.paid_orders || 0}</div></div>
-        <div class="stat"><div class="muted">Выполнено (DONE)</div><div class="v">${s.done_orders || 0}</div></div>
-        <div class="stat"><div class="muted">Чистые звёзды</div><div class="v">${s.net_stars || 0} ⭐</div></div>
-      `;
-
-      const prodEl = document.getElementById("products");
-      prodEl.innerHTML = "";
-      for (const p of data.products) {
-        const div = document.createElement("div");
-        div.className = "item";
-        div.innerHTML = `
-          <div>
-            <strong>#${p.id} ${p.name}</strong> — <b>${p.stars_price} ⭐</b>
-            <span class="muted">[${p.category}] ${p.active ? "активен" : "выключен"}</span>
-            <div class="muted">${p.description || ""}</div>
-          </div>
-          <div>
-            <button type="button" class="gray">${p.active ? "Выключить" : "Включить"}</button>
-          </div>
-        `;
-        div.querySelector("button").addEventListener("click", async () => {
-          await fetch(`/api/admin/products/${p.id}`, {
-            method: "PATCH",
-            headers: headers(),
-            body: JSON.stringify({ active: !p.active })
-          });
-          loadAll();
-        });
-        prodEl.appendChild(div);
-      }
-
-      const ordEl = document.getElementById("orders");
-      ordEl.innerHTML = "";
-      for (const o of data.orders) {
-        const div = document.createElement("div");
-        div.className = "item";
-        div.innerHTML = `
-          <div>
-            <div><strong>#${o.id}</strong> • <b>${o.stars_amount} ⭐</b> • <code>${o.status}</code> • ${o.product_name}</div>
-            <div class="muted">User ID: ${o.user_id} (@${o.username || "-"}) • ${o.details || "-"}</div>
-            <div class="muted">Charge: ${o.telegram_payment_charge_id}</div>
-          </div>
-          <div class="row">
-            <select>
-              <option value="PAID" ${o.status === "PAID" ? "selected" : ""}>PAID</option>
-              <option value="DONE" ${o.status === "DONE" ? "selected" : ""}>DONE</option>
-              <option value="CANCELLED" ${o.status === "CANCELLED" ? "selected" : ""}>CANCELLED</option>
-              <option value="REFUNDED" ${o.status === "REFUNDED" ? "selected" : ""}>REFUNDED</option>
-            </select>
-            <button type="button" class="gray">Статус</button>
-            ${o.status !== "REFUNDED" ? `<button type="button" class="warn">Возврат ⭐</button>` : ""}
-          </div>
-        `;
-        const sel = div.querySelector("select");
-        const btns = div.querySelectorAll("button");
-        btns[0].addEventListener("click", async () => {
-          await fetch(`/api/admin/orders/${o.id}/status`, {
-            method: "PATCH",
-            headers: headers(),
-            body: JSON.stringify({ status: sel.value })
-          });
-          loadAll();
-        });
-        if (btns[1]) {
-          btns[1].addEventListener("click", async () => {
-            const r = await fetch(`/api/admin/orders/${o.id}/refund`, {
-              method: "POST",
-              headers: headers()
-            });
-            const d = await r.json();
-            msgEl.textContent = d.message || d.detail || "Готово";
-            loadAll();
-          });
-        }
-        ordEl.appendChild(div);
-      }
-    }
-
-    document.getElementById("refreshBtn").addEventListener("click", loadAll);
-    document.getElementById("addProdBtn").addEventListener("click", async () => {
-      const name = document.getElementById("pName").value.trim();
-      const starsPrice = Number(document.getElementById("pPrice").value);
-      if (!name || !starsPrice) return;
-      await fetch("/api/admin/products", {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify({
-          category: document.getElementById("pCat").value.trim() || "Активация Gram",
-          name,
-          stars_price: starsPrice,
-          description: document.getElementById("pDesc").value.trim()
-        })
-      });
-      document.getElementById("pName").value = "";
-      document.getElementById("pPrice").value = "";
-      document.getElementById("pDesc").value = "";
-      loadAll();
-    });
-
-    loadAll();
-  </script>
-</body>
-</html>
-"""
-
-
-async def main() -> None:
+async def main():
     init_db()
-    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info")
+    config = uvicorn.Config(app, host=ADMIN_HOST, port=ADMIN_PORT, log_level="info")
     server = uvicorn.Server(config)
     await asyncio.gather(run_bot(), server.serve())
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        logger.info("Остановка")
+    asyncio.run(main())
