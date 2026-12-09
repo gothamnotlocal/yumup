@@ -38,7 +38,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("yumup")
+logger = logging.getLogger("shop")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
@@ -133,7 +133,8 @@ def init_db():
                 ("Активация Gram", "Активация Gram", "25 звёзд"),
             ]
             c.executemany(
-                "INSERT INTO products(category, name, price) VALUES(?, ?, ?)", seed
+                "INSERT INTO products(category, name, price) VALUES(?, ?, ?)",
+                seed,
             )
 
 
@@ -191,7 +192,7 @@ def kb_categories():
             [
                 InlineKeyboardButton(
                     text="🛍 Открыть Mini App",
-                    web_app=WebAppInfo(url=f"{WEBAPP_URL}/app"),
+                    web_app=WebAppInfo(url=WEBAPP_URL + "/app"),
                 )
             ]
         )
@@ -207,7 +208,8 @@ def kb_products(category: str):
     buttons = [
         [
             InlineKeyboardButton(
-                text=f"{r['name']} — {r['price']}", callback_data=f"prod:{r['id']}"
+                text=f"{r['name']} — {r['price']}",
+                callback_data=f"prod:{r['id']}",
             )
         ]
         for r in rows
@@ -227,7 +229,10 @@ async def send_stars_invoice_for_product(
     if not stars:
         raise ValueError("У товара не указана цена в звёздах")
     payload = json.dumps(
-        {"product_id": int(product_row["id"]), "details": (details or "Без комментария")[:200]},
+        {
+            "product_id": int(product_row["id"]),
+            "details": (details or "Без комментария")[:200],
+        },
         separators=(",", ":"),
     )
     await bot.send_invoice(
@@ -258,11 +263,14 @@ async def notify_admins_order(
         return
 
     who = f"@{user.username}" if user.username else "username не указан"
-    pay_line = (
-        f"\nОплата: <b>{paid_stars} ⭐ (XTR)</b>\nCharge ID: <code>{html.escape(charge_id)}</code>"
-        if paid_stars > 0
-        else "\nОплата: <b>Заявка без списания</b>"
-    )
+    if paid_stars > 0:
+        pay_line = (
+            f"\nОплата: <b>{paid_stars} ⭐ (XTR)</b>\n"
+            f"Charge ID: <code>{html.escape(charge_id)}</code>"
+        )
+    else:
+        pay_line = "\nОплата: <b>Заявка без списания</b>"
+
     msg = (
         f"🛒 <b>Новая заявка №{order_id}</b>\n"
         f"Товар: {html.escape(product_name)}\n"
@@ -294,7 +302,8 @@ async def start(message: Message, state: FSMContext):
 @dp.message(Command("myid"))
 async def myid(message: Message):
     await message.answer(
-        f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode="HTML"
+        f"Твой Telegram ID: <code>{message.from_user.id}</code>",
+        parse_mode="HTML",
     )
 
 
@@ -302,8 +311,11 @@ async def myid(message: Message):
 async def admin_link(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return await message.answer("Нет доступа.")
-    url_text = f"{WEBAPP_URL}/" if WEBAPP_URL else "URL твоего сервера/хостинга"
-    await message.answer(f"Админ-панель: <code>{html.escape(url_text)}</code>", parse_mode="HTML")
+    url_text = (WEBAPP_URL + "/") if WEBAPP_URL else "URL твоего сервера/хостинга"
+    await message.answer(
+        f"Админ-панель: <code>{html.escape(url_text)}</code>",
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data == "home")
@@ -328,7 +340,9 @@ async def category(call: CallbackQuery):
 async def product(call: CallbackQuery, state: FSMContext):
     pid = int(call.data.split(":")[1])
     with db() as c:
-        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (pid,)
+        ).fetchone()
     if not p:
         await call.answer("Эта позиция сейчас недоступна.", show_alert=True)
         return
@@ -350,7 +364,9 @@ async def create_order_choice(message: Message, state: FSMContext):
     details = (message.text or "").strip()[:1500] or "Без комментария"
 
     with db() as c:
-        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (pid,)
+        ).fetchone()
     if not p:
         await state.clear()
         return await message.answer(
@@ -396,7 +412,9 @@ async def submit_unpaid_request(call: CallbackQuery):
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     with db() as c:
-        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (pid,)
+        ).fetchone()
         if not p:
             await call.answer("Позиция уже недоступна.", show_alert=True)
             return
@@ -439,7 +457,9 @@ async def start_stars_payment(call: CallbackQuery):
     details = pending_details.get(u.id, "Без комментария")
 
     with db() as c:
-        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (pid,)
+        ).fetchone()
     if not p:
         await call.answer("Позиция недоступна.", show_alert=True)
         return
@@ -458,7 +478,9 @@ async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery):
         payload = json.loads(pre_checkout_query.invoice_payload)
         pid = int(payload.get("product_id", 0))
         with db() as c:
-            p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (pid,)).fetchone()
+            p = c.execute(
+                "SELECT * FROM products WHERE id=? AND active=1", (pid,)
+            ).fetchone()
         expected = parse_stars_price(p["price"]) if p else None
         if not p or not expected or int(pre_checkout_query.total_amount) != expected:
             await pre_checkout_query.answer(
@@ -564,8 +586,8 @@ def check_auth(credentials: HTTPBasicCredentials):
 
 def page(body: str) -> str:
     head = 
-        '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>Админ-панель</title><style>"
         "*{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif}"
         "main{max-width:1100px;margin:35px auto;padding:0 16px}h1{font-size:26px}h2{font-size:19px;margin-top:30px}"
@@ -575,7 +597,7 @@ def page(body: str) -> str:
         "button.secondary{background:#303036;color:#eee}table{width:100%;border-collapse:collapse}"
         "td,th{text-align:left;padding:9px;border-bottom:1px solid #38383d;vertical-align:top}"
         ".muted{color:#aaa}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}"
-        ".tag{padding:4px 8px;border-radius:20px;background:#303036}a{color:#ddd}.danger{background:#4b2222;color:white}"
+        "a{color:#ddd}.danger{background:#4b2222;color:white}"
         "@media(max-width:700pxtd,th{padding:6px}}"
         "</style></head><body><main>"
     )
@@ -635,9 +657,9 @@ async def api_products():
         ).fetchall()
     items = []
     for r in rows:
-        d = dict(r)
-        d["stars"] = parse_stars_price(d["price"])
-        items.append(d)
+        item = dict(r)
+        item["stars"] = parse_stars_price(item["price"])
+        items.append(item)
     return {"products": items}
 
 
@@ -669,11 +691,8 @@ async def api_webapp_request_order(body: WebAppOrderReq):
     u_data = verified["user_data"]
     uid = int(u_data["id"])
     username = str(u_data.get("username") or "")
-    full_name = str(
-        " ".join(x for x in [u_data.get("first_name"), u_data.get("last_name")] if x)
-        or username
-        or f"User {uid}"
-    )
+    parts = [x for x in [u_data.get("first_name"), u_data.get("last_name")] if x]
+    full_name = str(" ".join(parts) or username or f"User {uid}")
     details = (body.details or "").strip()[:1500] or "Без комментария"
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -688,7 +707,16 @@ async def api_webapp_request_order(body: WebAppOrderReq):
             INSERT INTO orders(user_id, username, full_name, category, product, price, details, status, created_at)
             VALUES(?, ?, ?, ?, ?, ?, ?, 'Новая', ?)
             """,
-            (uid, username, full_name, p["category"], p["name"], p["price"], details, now_str),
+            (
+                uid,
+                username,
+                full_name,
+                p["category"],
+                p["name"],
+                p["price"],
+                details,
+                now_str,
+            ),
         )
         order_id = cur.lastrowid
 
@@ -711,103 +739,102 @@ async def api_webapp_request_order(body: WebAppOrderReq):
 
 @app.get("/app", response_class=HTMLResponse)
 async def webapp_page(_: Request):
-    return """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Магазин</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>
-*{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif;padding:16px}
-.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
-.cats{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px}
-.cat{background:#1b1b1f;color:#ccc;border:1px solid #333338;border-radius:20px;padding:7px 14px;cursor:pointer;white-space:nowrap}
-.cat.active{background:#eee;color:#111;border-color:#eee;font-weight:700}
-input{width:100%;background:#1b1b1f;color:#eee;border:1px solid #333338;border-radius:10px;padding:11px;margin-bottom:12px}
-.card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:14px;margin-bottom:10px}
-.row{display:flex;justify-content:space-between;gap:10px;align-items:center}
-.btns{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-button{background:#eee;color:#111;border:0;border-radius:9px;padding:9px 13px;cursor:pointer;font-weight:600}
-button.sec{background:#303036;color:#eee}
-.muted{color:#aaa;font-size:13px}
-</style></head><body>
-<div class="top"><h2 style="margin:0">Каталог</h2><span class="muted">⭐ Stars & Заявки</span></div>
-<div class="cats" id="cats"></div>
-<input id="details" placeholder="Комментарий к заказу (необязательно)" maxlength="1500">
-<div id="list">Загрузка...</div>
-<p class="muted" id="status"></p>
-<script>
-const tg = window.Telegram.WebApp;
-tg.ready(); tg.expand();
-let products = [], activeCat = "Все";
-const catsEl = document.getElementById("cats"), listEl = document.getElementById("list"), statusEl = document.getElementById("status");
+    return (
+        "<!doctype html><html lang='ru'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Магазин</title>"
+        "<script src='https://telegram.org/js/telegram-web-app.js'></script>"
+        "<style>"
+        "*{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif;padding:16px}"
+        ".top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}"
+        ".cats{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px}"
+        ".cat{background:#1b1b1f;color:#ccc;border:1px solid #333338;border-radius:20px;padding:7px 14px;cursor:pointer;white-space:nowrap}"
+        ".cat.active{background:#eee;color:#111;border-color:#eee;font-weight:700}"
+        "input{width:100%;background:#1b1b1f;color:#eee;border:1px solid #333338;border-radius:10px;padding:11px;margin-bottom:12px}"
+        ".card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:14px;margin-bottom:10px}"
+        ".row{display:flex;justify-content:space-between;gap:10px;align-items:center}"
+        ".btns{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}"
+        "button{background:#eee;color:#111;border:0;border-radius:9px;padding:9px 13px;cursor:pointer;font-weight:600}"
+        "button.sec{background:#303036;color:#eee}.muted{color:#aaa;font-size:13px}"
+        "</style></head><body>"
+        "<div class='top'><h2 style='margin:0'>Каталог</h2><span class='muted'>⭐ Stars & Заявки</span></div>"
+        "<div class='cats' id='cats'></div>"
+        "<input id='details' placeholder='Комментарий к заказу (необязательно)' maxlength='1500'>"
+        "<div id='list'>Загрузка...</div>"
+        "<p class='muted' id='status'></p>"
+        "<script>"
+        "const tg=window.Telegram.WebApp;tg.ready();tg.expand();"
+        "let products=[],activeCat='Все';"
+        "const catsEl=document.getElementById('cats'),listEl=document.getElementById('list'),statusEl=document.getElementById('status');"
+        "function renderCats(){"
+        "const uniq=['Все',...new Set(products.map(p=>p.category))];catsEl.innerHTML='';"
+        "for(const c of uniq){const b=document.createElement('button');b.type='button';"
+        "b.className='cat'+(c===activeCat?' active':'');b.textContent=c;"
+        "b.onclick=()=>{activeCat=c;renderCats();renderList();};catsEl.appendChild(b);}}"
+        "async function callApi(url,productId){"
+        "if(!tg.initData){statusEl.textContent='Открой внутри Telegram.';return;}"
+        "statusEl.textContent='Отправляем...';"
+        "const det=document.getElementById('details').value.trim()||'Без комментария';"
+        "const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({init_data:tg.initData,product_id:productId,details:det})});"
+        "const d=await r.json();statusEl.textContent=d.message||d.detail||'Готово';"
+        "if(r.ok)setTimeout(()=>tg.close(),900);}"
+        "function renderList(){"
+        "const items=activeCat==='Все'?products:products.filter(p=>p.category===activeCat);listEl.innerHTML='';"
+        "for(const p of items){const div=document.createElement('div');div.className='card';"
+        "div.innerHTML=`<div class='row'><div><strong>${p.name}</strong><div class='muted'>${p.category}</div></div><strong>${p.price}</strong></div><div class='btns'></div>`;"
+        "const btns=div.querySelector('.btns');"
+        "if(p.stars){const b1=document.createElement('button');b1.type='button';b1.textContent=`⭐ Оплатить ${p.stars} звёзд`;"
+        "b1.onclick=()=>callApi('/api/webapp/stars-invoice',p.id);btns.appendChild(b1);}"
+        "const b2=document.createElement('button');b2.type='button';b2.className='sec';b2.textContent='📩 Заявка';"
+        "b2.onclick=()=>callApi('/api/webapp/request-order',p.id);btns.appendChild(b2);listEl.appendChild(div);}}"
+        "(async()=>{try{const r=await fetch('/api/products');const d=await r.json();"
+        "products=d.products||[];renderCats();renderList();}catch(_){listEl.textContent='Ошибка загрузки каталога';}})();"
+        "</script></body></html>"
+    )
 
-function renderCats() {
-  const uniq = ["Все", ...new Set(products.map(p => p.category))];
-  catsEl.innerHTML = "";
-  for (const c of uniq) {
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "cat" + (c === activeCat ? " active" : "");
-    b.textContent = c;
-    b.onclick = () => { activeCat = c; renderCats(); renderList(); };
-    catsEl.appendChild(b);
-  }
-}
 
-async function callApi(url, productId) {
-  if (!tg.initData) { statusEl.textContent = "Открой внутри Telegram."; return; }
-  statusEl.textContent = "Отправляем...";
-  const r = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ init_data: tg.initData, product_id: productId, details: document.getElementById("details").value.trim() || "Без комментария" })
-  });
-  const d = await r.json();
-  statusEl.textContent = d.message || d.detail || "Готово";
-  if (r.ok) setTimeout(() => tg.close(), 900);
-}
-
-function renderList() {
-  const items = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
-  listEl.innerHTML = "";
-  for (const p of items) {
-    const div = document.createElement("div");
-    div.className = "card";
-    div.innerHTML = `<div class="row"><div><strong>${p.name}</strong><div class="muted">${p.category}</div></div><strong>${p.price}</strong></div><div class="btns"></div>`;
-    const btns = div.querySelector(".btns");
-    if (p.stars) {
-      const b1 = document.createElement("button");
-      b1.type = "button"; b1.textContent = `⭐ Оплатить ${p.stars} звёзд`;
-      b1.onclick = () => callApi("/api/webapp/stars-invoice", p.id);
-      btns.appendChild(b1);
-    }
-    const b2 = document.createElement("button");
-    b2.type = "button"; b2.className = "sec"; b2.textContent = "📩 Заявка";
-    b2.onclick = () => callApi("/api/webapp/request-order", p.id);
-    btns.appendChild(b2);
-    listEl.appendChild(div);
-  }
-}
-
-(async () => {
-  try {
-    const r = await fetch("/api/products");
-    const d = await r.json();
-    products = d.products || [];
-    renderCats(); renderList();
-  } catch (_) { listEl.textContent = "Ошибка загрузки каталога"; }
-})();
-</script></body></html>"""
+def _render_product_row(r) -> str:
+    cat_v = html.escape(r["category"], quote=True)
+    name_v = html.escape(r["name"], quote=True)
+    price_v = html.escape(r["price"], quote=True)
+    active_txt = "Вкл." if r["active"] else "Выкл."
+    return (
+        f"<tr>"
+        f"<td>{r['id']}</td>"
+        f"<td>{html.escape(r['category'])}</td>"
+        f"<td>{html.escape(r['name'])}</td>"
+        f"<td>{html.escape(r['price'])}</td>"
+        f"<td>{active_txt}</td>"
+        f"<td>"
+        f"<form class='row' method='post' action='/product/{r['id']}/edit'>"
+        f"<input name='category' value='{cat_v}' required>"
+        f"<input name='name' value='{name_v}' required>"
+        f"<input name='price' value='{price_v}' required>"
+        f"<button>Сохранить</button></form>"
+        f"<form method='post' action='/product/{r['id']}/toggle'><button class='secondary'>Вкл/выкл</button></form>"
+        f"<form method='post' action='/product/{r['id']}/delete'><button class='danger'>Удалить</button></form>"
+        f"</td></tr>"
+    )
 
 
 def _render_order_row(r) -> str:
-    stars_html = f"<br><span class='muted'>⭐ {r['stars_amount']}</span>" if r["stars_amount"] else ""
+    stars_html = (
+        f"<br><span class='muted'>⭐ {r['stars_amount']}</span>"
+        if r["stars_amount"]
+        else ""
+    )
     charge_html = (
         f"<br><span class='muted'>Charge: {html.escape(r['telegram_payment_charge_id'])}</span>"
         if r["telegram_payment_charge_id"]
         else ""
     )
     statuses = ["Новая", "Оплачена (⭐)", "В работе", "Выполнена", "Отменена", "Возвращена"]
-    options = "".join(
-        f"<option {'selected' if s == r['status'] else ''}>{html.escape(s)}</option>"
-        for s in statuses
-    )
-    refund_btn = (
+    opts = []
+    for s in statuses:
+        sel = " selected" if s == r["status"] else ""
+        opts.append(f"<option{sel}>{html.escape(s)}</option>")
+    refund_html = (
         f"<form method='post' action='/order/{r['id']}/refund'><button class='danger'>Вернуть ⭐</button></form>"
         if r["telegram_payment_charge_id"] and r["status"] != "Возвращена"
         else ""
@@ -818,7 +845,7 @@ def _render_order_row(r) -> str:
         f"<td>{html.escape(r['product'])}<br>{html.escape(r['price'])}{stars_html}</td>"
         f"<td>{html.escape(r['full_name'] or '')}<br>@{html.escape(r['username'] or '—')}<br>ID: {r['user_id']}</td>"
         f"<td>{html.escape(r['details'] or '')}{charge_html}</td>"
-        f"<td><form method='post' action='/order/{r['id']}/status'><select name='status'>{options}</select><button>Обновить</button></form>{refund_btn}</td>"
+        f"<td><form method='post' action='/order/{r['id']}/status'><select name='status'>{''.join(opts)}</select><button>Обновить</button></form>{refund_html}</td>"
         f"</tr>"
     )
 
@@ -839,29 +866,23 @@ async def dashboard(
             or 0
         )
 
-    p_rows = "".join(
-        f"<tr><td>{r['id']}</td><td>{html.escape(r['category'])}</td><td>{html.escape(r['name'])}</td>"
-        f"<td>{html.escape(r['price'])}</td><td>{'Вкл.' if r['active'] else 'Выкл.'}</td><td>"
-        f"<form class='row' method='post' action='/product/{r['id']}/edit'>"
-        f"<input name='category' value='{html.escape(r['category'], quote=True)}' required>"
-        f"<input name='name' value='{html.escape(r['name'], quote=True)}' required>"
-        f"<input name='price' value='{html.escape(r['price'], quote=True)}' required>"
-        f"<button>Сохранить</button></form>"
-        f"<form method='post' action='/product/{r['id']}/toggle'><button class='secondary'>Вкл/выкл</button></form>"
-        f"<form method='post' action='/product/{r['id']}/delete' onsubmit='return confirm(\"Удалить позицию?\")'><button class='danger'>Удалить</button></form></td></tr>"
-        for r in products
-    )
-
+    p_rows = "".join(_render_product_row(r) for r in products)
     o_rows = "".join(_render_order_row(r) for r in orders)
 
     body = (
-        f"<h1>Админ-панель магазина</h1>"
+        "<h1>Админ-панель магазина</h1>"
         f"<p class='muted'>Всего заявок: {total} · Оплачено звёздами: {stars_sum} ⭐. Новые заявки также приходят в Telegram.</p>"
-        f"<section class='card'><h2>Добавить товар</h2><form class='row' method='post' action='/product/add'>"
-        f"<input name='category' placeholder='Категория' required><input name='name' placeholder='Название товара' required>"
-        f"<input name='price' placeholder='Цена, например 50 звёзд' required><button>Добавить</button></form></section>"
-        f"<h2>Каталог и цены</h2><div class='card' style='overflow:auto'><table><tr><th>ID</th><th>Категория</th><th>Товар</th><th>Цена</th><th>Статус</th><th>Управление</th></tr>{p_rows}</table></div>"
-        f"<h2>Последние заявки</h2><div class='card' style='overflow:auto'><table><tr><th>Заказ</th><th>Позиция</th><th>Клиент</th><th>Комментарий</th><th>Статус</th></tr>{o_rows}</table></div>"
+        "<section class='card'><h2>Добавить товар</h2><form class='row' method='post' action='/product/add'>"
+        "<input name='category' placeholder='Категория' required>"
+        "<input name='name' placeholder='Название товара' required>"
+        "<input name='price' placeholder='Цена, например 50 звёзд' required>"
+        "<button>Добавить</button></form></section>"
+        "<h2>Каталог и цены</h2><div class='card' style='overflow:auto'><table>"
+        "<tr><th>ID</th><th>Категория</th><th>Товар</th><th>Цена</th><th>Статус</th><th>Управление</th></tr>"
+        f"{p_rows}</table></div>"
+        "<h2>Последние заявки</h2><div class='card' style='overflow:auto'><table>"
+        "<tr><th>Заказ</th><th>Позиция</th><th>Клиент</th><th>Комментарий</th><th>Статус</th></tr>"
+        f"{o_rows}</table></div>"
     )
     return HTMLResponse(page(body))
 
