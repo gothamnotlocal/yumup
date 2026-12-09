@@ -31,7 +31,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("stars_shop")
+logger = logging.getLogger("yumup_shop")
 
 # --- Конфигурация ---
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -85,7 +85,7 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS products (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                category TEXT NOT NULL DEFAULT 'Digital',
+                category TEXT NOT NULL DEFAULT 'Активация Gram',
                 name TEXT NOT NULL,
                 stars_price INTEGER NOT NULL CHECK(stars_price > 0),
                 description TEXT NOT NULL DEFAULT '',
@@ -118,9 +118,9 @@ def init_db() -> None:
                 VALUES (?, ?, ?, ?, 1)
                 """,
                 [
-                    ("Digital", "VIP Pass", 50, "Доступ к приватным материалам"),
+                    ("Активация Gram", "Активация Gram", 25, "Быстрая активация после оплаты"),
+                    ("Digital", "VIP Pass", 50, "Доступ к закрытым материалам"),
                     ("Digital", "Pro Pack", 100, "Расширенный набор функций"),
-                    ("Services", "Custom Setup", 250, "Индивидуальная настройка под ключ"),
                 ],
             )
 
@@ -149,7 +149,6 @@ def record_paid_order(
     details: str,
     charge_id: str,
 ) -> tuple[int, bool]:
-    """Возвращает (order_id, is_new)."""
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as c:
         existing = c.execute(
@@ -184,9 +183,7 @@ def record_paid_order(
 
 def set_order_status(order_id: int, status: str) -> Optional[dict]:
     with get_db() as c:
-        cur = c.execute(
-            "UPDATE orders SET status = ? WHERE id = ?", (status, order_id)
-        )
+        cur = c.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
         if cur.rowcount == 0:
             return None
         row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
@@ -207,7 +204,7 @@ async def notify_admins(text: str) -> None:
             logger.warning("Не удалось уведомить админа %s: %s", admin_id, exc)
 
 
-# --- Проверка initData от Telegram Mini App ---
+# --- Проверка initData ---
 def verify_init_data(init_data: str, bot_token: str) -> Optional[dict]:
     if not init_data:
         return None
@@ -256,8 +253,9 @@ async def send_stars_invoice(chat_id: int, product_id: int, details: str = "") -
     if not product:
         raise ValueError("Товар не найден или выключен")
 
+    clean_details = details.strip() or "Без комментария"
     payload = json.dumps(
-        {"product_id": product["id"], "details": details[:200]},
+        {"product_id": product["id"], "details": clean_details[:200]},
         separators=(",", ":"),
     )
     prices = [LabeledPrice(label=product["name"][:64], amount=int(product["stars_price"]))]
@@ -272,44 +270,69 @@ async def send_stars_invoice(chat_id: int, product_id: int, details: str = "") -
     )
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    rows = []
+def categories_keyboard() -> InlineKeyboardMarkup:
+    with get_db() as c:
+        cats = [
+            r["category"]
+            for r in c.execute(
+                "SELECT DISTINCT category FROM products WHERE active = 1 ORDER BY id"
+            ).fetchall()
+        ]
+    rows = [
+        [InlineKeyboardButton(text=cat, callback_data=f"cat:{cat}")] for cat in cats
+    ]
     if WEBAPP_URL:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Открыть магазин", web_app=WebAppInfo(url=WEBAPP_URL)
+                    text="Открыть Mini App", web_app=WebAppInfo(url=WEBAPP_URL)
                 )
             ]
         )
-        if is_admin(message.from_user.id if message.from_user else None):
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="Админка (Web)",
-                        web_app=WebAppInfo(url=f"{WEBAPP_URL}/admin-ui"),
-                    )
-                ]
-            )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    kb = categories_keyboard()
+    await message.answer("Выбери категорию:", reply_markup=kb)
+
+
+@router.callback_query(F.data == "back:cats")
+async def cb_back_cats(callback: CallbackQuery) -> None:
+    if not callback.message:
+        return
+    await callback.message.edit_text("Выбери категорию:", reply_markup=categories_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("cat:"))
+async def cb_select_category(callback: CallbackQuery) -> None:
+    if not callback.message:
+        return
+    cat = callback.data.split(":", 1)[1]
     with get_db() as c:
-        products = c.execute(
-            "SELECT id, name, stars_price FROM products WHERE active = 1 ORDER BY id LIMIT 10"
+        items = c.execute(
+            "SELECT id, name, stars_price FROM products WHERE active = 1 AND category = ? ORDER BY id",
+            (cat,),
         ).fetchall()
 
-    for p in products:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"Купить {p['name']} — {p['stars_price']} ⭐",
-                    callback_data=f"buy:{p['id']}",
-                )
-            ]
-        )
-
-    kb = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
-    await message.answer("Выберите товар или откройте магазин:", reply_markup=kb)
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{item['name']} — {item['stars_price']} звёзд",
+                callback_data=f"buy:{item['id']}",
+            )
+        ]
+        for item in items
+    ]
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="back:cats")])
+    await callback.message.edit_text(
+        f"Категория: <b>{html.escape(cat)}</b>\nВыбери позицию:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("buy:"))
@@ -318,11 +341,26 @@ async def cb_buy_product(callback: CallbackQuery) -> None:
         return
     try:
         product_id = int(callback.data.split(":", 1)[1])
-        await send_stars_invoice(chat_id=callback.message.chat.id, product_id=product_id)
-        await callback.answer("Счёт выставлен")
+        product = get_active_product(product_id)
+        if not product:
+            await callback.answer("Товар недоступен", show_alert=True)
+            return
+
+        await send_stars_invoice(
+            chat_id=callback.message.chat.id,
+            product_id=product_id,
+            details="Без комментария",
+        )
+        await callback.message.answer(
+            f"Вы выбрали: <b>{html.escape(product['name'])}</b>\n"
+            f"Цена: <b>{product['stars_price']} звёзд</b>\n\n"
+            f"Счёт на оплату отправлен выше. Если нужно указать пожелания — открой Mini App и напиши комментарий перед покупкой.",
+            parse_mode="HTML",
+        )
+        await callback.answer()
     except Exception as exc:
-        logger.warning("Ошибка кнопки покупки: %s", exc)
-        await callback.answer("Товар недоступен", show_alert=True)
+        logger.warning("Ошибка покупки: %s", exc)
+        await callback.answer("Не удалось выставить счёт", show_alert=True)
 
 
 @router.message(Command("admin"))
@@ -340,12 +378,10 @@ async def cmd_admin(message: Message) -> None:
             FROM orders
             """
         ).fetchone()
-        orders = c.execute(
-            "SELECT * FROM orders ORDER BY id DESC LIMIT 10"
-        ).fetchall()
+        orders = c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 10").fetchall()
 
     lines = [
-        "<b>Админ-панель</b>",
+        "<b>Админ-панель YumUp</b>",
         f"Заказов: <b>{stats['orders_count']}</b> | Чистые звёзды: <b>{stats['net_stars']} ⭐</b>",
         "",
         "<b>Последние заказы:</b>",
@@ -391,9 +427,7 @@ async def on_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
         await pre_checkout_query.answer(ok=True)
     except Exception as exc:
         logger.exception("Ошибка pre_checkout_query: %s", exc)
-        await pre_checkout_query.answer(
-            ok=False, error_message="Ошибка проверки счёта."
-        )
+        await pre_checkout_query.answer(ok=False, error_message="Ошибка проверки счёта.")
 
 
 @router.message(F.successful_payment)
@@ -405,10 +439,10 @@ async def on_successful_payment(message: Message) -> None:
     try:
         payload = json.loads(sp.invoice_payload)
         product_id = int(payload.get("product_id", 0))
-        details = str(payload.get("details", ""))
+        details = str(payload.get("details", "Без комментария"))
     except Exception:
         product_id = 0
-        details = ""
+        details = "Без комментария"
 
     product = get_product_any(product_id)
     product_name = product["name"] if product else f"Item #{product_id}"
@@ -425,11 +459,10 @@ async def on_successful_payment(message: Message) -> None:
     )
 
     if not is_new:
-        logger.info("Повторный successful_payment проигнорирован, заказ #%s", order_id)
         return
 
     await message.answer(
-        f"Оплата прошла. Заказ <b>#{order_id}</b> ({html.escape(product_name)}) — <b>{sp.total_amount} ⭐</b>.",
+        f"Оплата прошла! Заказ <b>#{order_id}</b> (<b>{html.escape(product_name)}</b> — <b>{sp.total_amount} ⭐</b>) принят в работу.",
         parse_mode="HTML",
     )
 
@@ -438,18 +471,18 @@ async def on_successful_payment(message: Message) -> None:
         f"@{message.from_user.username}" if message.from_user.username else "no_username"
     )
     safe_prod = html.escape(product_name)
-    safe_details = html.escape(details or "-")
+    safe_details = html.escape(details or "Без комментария")
 
     await notify_admins(
         f"<b>Новый заказ #{order_id}</b>\n"
-        f"Клиент: {safe_name} ({safe_user}, <code>{message.from_user.id}</code>)\n"
-        f"Товар: {safe_prod} — <b>{sp.total_amount} ⭐</b>\n"
-        f"Детали: {safe_details}\n"
+        f"Покупатель: {safe_name} ({safe_user}, ID: <code>{message.from_user.id}</code>)\n"
+        f"Позиция: {safe_prod} — <b>{sp.total_amount} ⭐</b>\n"
+        f"Комментарий: {safe_details}\n"
         f"Charge ID: <code>{html.escape(sp.telegram_payment_charge_id)}</code>"
     )
 
 
-# --- Запуск бота и FastAPI ---
+# --- Запуск ---
 async def run_bot() -> None:
     while True:
         try:
@@ -476,7 +509,7 @@ async def lifespan(_: FastAPI):
             pass
 
 
-app = FastAPI(title="Telegram Stars Shop & Admin", lifespan=lifespan)
+app = FastAPI(title="YumUp Stars Shop", lifespan=lifespan)
 
 
 class InvoiceRequest(BaseModel):
@@ -486,7 +519,7 @@ class InvoiceRequest(BaseModel):
 
 
 class ProductCreateRequest(BaseModel):
-    category: str = Field(default="Digital", min_length=1, max_length=50)
+    category: str = Field(default="Активация Gram", min_length=1, max_length=50)
     name: str = Field(..., min_length=1, max_length=100)
     stars_price: int = Field(..., gt=0, le=100000)
     description: str = Field(default="", max_length=255)
@@ -533,10 +566,9 @@ async def api_create_stars_invoice(body: InvoiceRequest) -> JSONResponse:
         logger.exception("Ошибка отправки счёта: %s", exc)
         raise HTTPException(status_code=500, detail="Не удалось выставить счёт")
 
-    return JSONResponse({"ok": True, "message": "Счёт отправлен в чат с ботом"})
+    return JSONResponse({"ok": True, "message": "Счёт отправлен в чат"})
 
 
-# --- Admin API ---
 @app.get("/api/admin/overview")
 async def api_admin_overview(
     x_admin_key: Optional[str] = Header(default=None),
@@ -661,41 +693,180 @@ async def storefront_page(_: Request) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Stars Store</title>
+  <title>YumUp — Магазин</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 16px; background: #0f1115; color: #f3f4f6; }
-    .card { background: #181b22; border: 1px solid #262b36; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-    .price { font-weight: 700; color: #fbbf24; white-space: nowrap; }
-    button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 10px 14px; font-weight: 600; cursor: pointer; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    input { width: 100%; box-sizing: border-box; margin: 10px 0; padding: 10px; border-radius: 8px; border: 1px solid #2b3140; background: #111318; color: #fff; }
-    .muted { color: #9ca3af; font-size: 13px; }
+    :root {
+      --bg: #0e1015;
+      --card: #171a22;
+      --card-2: #1e232e;
+      --border: #2a303f;
+      --text: #f5f7fb;
+      --muted: #9aa3b2;
+      --accent: #3b82f6;
+      --gold: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .title { font-size: 20px; font-weight: 700; margin: 0; }
+    .badge {
+      background: rgba(251, 191, 36, 0.14);
+      color: var(--gold);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .cats {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 6px;
+      margin-bottom: 12px;
+    }
+    .cat-btn {
+      background: var(--card);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .cat-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .input {
+      width: 100%;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 14px;
+      margin-bottom: 14px;
+      outline: none;
+    }
+    .input:focus { border-color: var(--accent); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .name { font-size: 16px; font-weight: 700; }
+    .desc { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .price {
+      background: var(--card-2);
+      color: var(--gold);
+      padding: 6px 10px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 14px;
+      white-space: nowrap;
+    }
+    .buy-btn {
+      margin-top: 12px;
+      width: 100%;
+      padding: 11px 14px;
+      border: 0;
+      border-radius: 12px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .buy-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .status {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 8px;
+      min-height: 18px;
+    }
   </style>
 </head>
 <body>
-  <h2>Каталог (оплата в ⭐)</h2>
-  <input id="details" type="text" maxlength="200" placeholder="Комментарий или данные заказа (необязательно)" />
+  <div class="header">
+    <h1 class="title">Каталог</h1>
+    <div class="badge">Оплата в ⭐</div>
+  </div>
+
+  <div class="cats" id="cats"></div>
+
+  <input
+    id="details"
+    class="input"
+    type="text"
+    maxlength="200"
+    placeholder="Напиши пожелания к заказу или «Без комментария»"
+  />
+
   <div id="list">Загрузка...</div>
-  <p id="status" class="muted"></p>
+  <div id="status" class="status"></div>
 
   <script>
     const tg = window.Telegram.WebApp;
     tg.ready();
     tg.expand();
 
+    let allProducts = [];
+    let activeCategory = "Все";
+
+    const catsEl = document.getElementById("cats");
     const listEl = document.getElementById("list");
     const statusEl = document.getElementById("status");
     const detailsEl = document.getElementById("details");
 
+    function renderCats() {
+      const unique = ["Все", ...new Set(allProducts.map(p => p.category || "Другое"))];
+      catsEl.innerHTML = "";
+      for (const cat of unique) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cat-btn" + (cat === activeCategory ? " active" : "");
+        btn.textContent = cat;
+        btn.addEventListener("click", () => {
+          activeCategory = cat;
+          renderCats();
+          renderProducts();
+        });
+        catsEl.appendChild(btn);
+      }
+    }
+
     async function buy(productId, btn) {
       if (!tg.initData) {
-        statusEl.textContent = "Откройте страницу внутри Telegram Mini App.";
+        statusEl.textContent = "Открой магазин внутри Telegram.";
         return;
       }
       btn.disabled = true;
       statusEl.textContent = "Отправляем счёт в чат...";
+      const comment = detailsEl.value.trim() || "Без комментария";
       try {
         const res = await fetch("/api/create-stars-invoice", {
           method: "POST",
@@ -703,7 +874,7 @@ async def storefront_page(_: Request) -> str:
           body: JSON.stringify({
             init_data: tg.initData,
             product_id: productId,
-            details: detailsEl.value.trim()
+            details: comment
           })
         });
         const data = await res.json();
@@ -720,35 +891,51 @@ async def storefront_page(_: Request) -> str:
       }
     }
 
+    function renderProducts() {
+      const filtered = activeCategory === "Все"
+        ? allProducts
+        : allProducts.filter(p => (p.category || "Другое") === activeCategory);
+
+      listEl.innerHTML = "";
+      if (!filtered.length) {
+        listEl.innerHTML = '<div class="card desc">В этой категории пока нет позиций.</div>';
+        return;
+      }
+
+      for (const p of filtered) {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <div class="top">
+            <div>
+              <div class="name">${p.name}</div>
+              <div class="desc">${p.description || "Категория: " + p.category}</div>
+            </div>
+            <div class="price">${p.stars_price} ⭐</div>
+          </div>
+          <button type="button" class="buy-btn">Купить за ${p.stars_price} ⭐</button>
+        `;
+        card.querySelector("button").addEventListener("click", (e) => buy(p.id, e.currentTarget));
+        listEl.appendChild(card);
+      }
+    }
+
     async function load() {
       try {
         const res = await fetch("/api/products");
         const data = await res.json();
         if (!res.ok) {
-          listEl.textContent = data.detail || "Ошибка загрузки товаров";
+          listEl.textContent = data.detail || "Ошибка загрузки";
           return;
         }
-        listEl.innerHTML = "";
-        for (const p of data.products) {
-          const card = document.createElement("div");
-          card.className = "card";
-          card.innerHTML = `
-            <div class="row">
-              <div>
-                <div><strong>${p.name}</strong> <span class="muted">(${p.category})</span></div>
-                <div class="muted">${p.description || ""}</div>
-              </div>
-              <div class="price">${p.stars_price} ⭐</div>
-            </div>
-            <div style="margin-top:10px;"><button type="button">Купить за ${p.stars_price} ⭐</button></div>
-          `;
-          card.querySelector("button").addEventListener("click", (e) => buy(p.id, e.currentTarget));
-          listEl.appendChild(card);
-        }
+        allProducts = data.products || [];
+        renderCats();
+        renderProducts();
       } catch (_) {
         listEl.textContent = "Не удалось загрузить каталог";
       }
     }
+
     load();
   </script>
 </body>
@@ -763,25 +950,25 @@ async def admin_ui_page(_: Request) -> str:
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Admin Panel — Stars Shop</title>
+  <title>Админка — YumUp</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 16px; background: #0f1115; color: #f3f4f6; }
+    body { font-family: system-ui, sans-serif; margin: 16px; background: #0e1015; color: #f5f7fb; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 16px; }
-    .stat { background: #181b22; border: 1px solid #262b36; border-radius: 10px; padding: 12px; }
+    .stat { background: #171a22; border: 1px solid #2a303f; border-radius: 12px; padding: 12px; }
     .stat .v { font-size: 20px; font-weight: 700; color: #fbbf24; }
-    .card { background: #181b22; border: 1px solid #262b36; border-radius: 12px; padding: 14px; margin-bottom: 14px; }
-    input, select, button { padding: 8px 10px; border-radius: 8px; border: 1px solid #2b3140; background: #111318; color: #fff; }
-    button { background: #2563eb; border: 0; font-weight: 600; cursor: pointer; }
+    .card { background: #171a22; border: 1px solid #2a303f; border-radius: 14px; padding: 14px; margin-bottom: 14px; }
+    input, select, button { padding: 9px 11px; border-radius: 10px; border: 1px solid #2a303f; background: #10131a; color: #fff; }
+    button { background: #3b82f6; border: 0; font-weight: 600; cursor: pointer; }
     button.warn { background: #b45309; }
     button.gray { background: #374151; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
-    .item { border-top: 1px solid #262b36; padding: 10px 0; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .muted { color: #9ca3af; font-size: 13px; }
+    .item { border-top: 1px solid #2a303f; padding: 10px 0; display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .muted { color: #9aa3b2; font-size: 13px; }
   </style>
 </head>
 <body>
-  <h2>Админка магазина</h2>
+  <h2>Админка YumUp</h2>
 
   <div class="card">
     <div class="row">
@@ -794,9 +981,9 @@ async def admin_ui_page(_: Request) -> str:
   <div class="grid" id="stats"></div>
 
   <div class="card">
-    <h3>Новый товар</h3>
+    <h3>Добавить позицию</h3>
     <div class="row">
-      <input id="pCat" type="text" value="Digital" placeholder="Категория" style="width:120px;" />
+      <input id="pCat" type="text" value="Активация Gram" placeholder="Категория" style="width:160px;" />
       <input id="pName" type="text" placeholder="Название" style="flex:1; min-width:150px;" />
       <input id="pPrice" type="number" min="1" placeholder="Звёзд" style="width:100px;" />
       <input id="pDesc" type="text" placeholder="Описание" style="flex:1; min-width:160px;" />
@@ -805,7 +992,7 @@ async def admin_ui_page(_: Request) -> str:
   </div>
 
   <div class="card">
-    <h3>Товары</h3>
+    <h3>Позиции</h3>
     <div id="products"></div>
   </div>
 
@@ -928,7 +1115,7 @@ async def admin_ui_page(_: Request) -> str:
         method: "POST",
         headers: headers(),
         body: JSON.stringify({
-          category: document.getElementById("pCat").value.trim() || "Digital",
+          category: document.getElementById("pCat").value.trim() || "Активация Gram",
           name,
           stars_price: starsPrice,
           description: document.getElementById("pDesc").value.trim()
