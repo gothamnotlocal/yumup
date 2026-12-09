@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import html
 import json
 import logging
@@ -9,6 +11,7 @@ import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import parse_qsl
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -22,10 +25,12 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    WebAppInfo,
 )
 from fastapi import Depends, FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, Field
 from starlette.status import HTTP_303_SEE_OTHER
 import uvicorn
 
@@ -33,9 +38,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("shop")
+logger = logging.getLogger("yumup")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip().rstrip("/")
 ADMIN_IDS = {
     int(x.strip())
     for x in os.getenv("ADMIN_IDS", "").split(",")
@@ -47,7 +53,7 @@ ADMIN_PORT = int(os.getenv("PORT") or os.getenv("ADMIN_PORT") or "8080")
 DB_PATH = os.getenv("DB_PATH", "shop.sqlite3")
 
 if not BOT_TOKEN:
-    raise RuntimeError("Укажи BOT_TOKEN в .env")
+    raise RuntimeError("Укажи BOT_TOKEN в переменных окружения")
 if ADMIN_PASSWORD == "change-this-password":
     logger.warning("ВНИМАНИЕ: поменяй ADMIN_PASSWORD перед публикацией!")
 
@@ -139,6 +145,31 @@ def parse_stars_price(price_text: str) -> Optional[int]:
     return val if val > 0 else None
 
 
+def verify_init_data(init_data: str, bot_token: str) -> Optional[dict]:
+    if not init_data:
+        return None
+    params = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = params.pop("hash", None)
+    if not received_hash:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    calculated_hash = hmac.new(
+        secret_key, data_check_string.encode(), hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None
+
+    if "user" in params:
+        try:
+            params["user_data"] = json.loads(params["user"])
+        except json.JSONDecodeError:
+            return None
+    return params
+
+
 class OrderForm(StatesGroup):
     details = State()
 
@@ -155,6 +186,15 @@ def kb_categories():
             )
         ]
     rows = [[InlineKeyboardButton(text=x, callback_data="cat:" + x)] for x in cats]
+    if WEBAPP_URL:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🛍 Открыть Mini App",
+                    web_app=WebAppInfo(url=f"{WEBAPP_URL}/app"),
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -180,6 +220,26 @@ bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
 
+async def send_stars_invoice_for_product(
+    chat_id: int, product_row, details: str = "Без комментария"
+):
+    stars = parse_stars_price(product_row["price"])
+    if not stars:
+        raise ValueError("У товара не указана цена в звёздах")
+    payload = json.dumps(
+        {"product_id": int(product_row["id"]), "details": (details or "Без комментария")[:200]},
+        separators=(",", ":"),
+    )
+    await bot.send_invoice(
+        chat_id=chat_id,
+        title=str(product_row["name"])[:32],
+        description=f"{product_row['category']} — {product_row['name']}"[:255],
+        payload=payload,
+        currency="XTR",
+        prices=[LabeledPrice(label=str(product_row["name"])[:64], amount=stars)],
+    )
+
+
 async def notify_admins_order(
     order_id: int,
     user,
@@ -192,7 +252,7 @@ async def notify_admins_order(
 ):
     if not ADMIN_IDS:
         logger.warning(
-            "ADMIN_IDS не настроен. Заказ №%s сохранён в базе, уведомление не отправлено.",
+            "ADMIN_IDS не задан. Заказ №%s сохранён в базе, уведомление не отправлено.",
             order_id,
         )
         return
@@ -226,7 +286,7 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "Добро пожаловать! Выбери категорию товара.\n\n"
-        "После выбора оформишь заявку или оплатишь звёздами, а менеджер свяжется с тобой в личных сообщениях.",
+        "После выбора можно оплатить звёздами или отправить заявку менеджеру.",
         reply_markup=kb_categories(),
     )
 
@@ -242,9 +302,8 @@ async def myid(message: Message):
 async def admin_link(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return await message.answer("Нет доступа.")
-    await message.answer(
-        "Админ-панель доступна по адресу сайта, на котором запущен бот. Открой URL панели из настроек хостинга."
-    )
+    url_text = f"{WEBAPP_URL}/" if WEBAPP_URL else "URL твоего сервера/хостинга"
+    await message.answer(f"Админ-панель: <code>{html.escape(url_text)}</code>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "home")
@@ -299,6 +358,7 @@ async def create_order_choice(message: Message, state: FSMContext):
         )
 
     await state.clear()
+    pending_details[message.from_user.id] = details
     stars = parse_stars_price(p["price"])
     rows = [
         [
@@ -319,7 +379,6 @@ async def create_order_choice(message: Message, state: FSMContext):
             ],
         )
 
-    pending_details[message.from_user.id] = details
     await message.answer(
         f"Позиция: <b>{html.escape(p['name'])}</b> ({html.escape(p['price'])})\n"
         f"Комментарий: <i>{html.escape(details)}</i>\n\n"
@@ -385,23 +444,12 @@ async def start_stars_payment(call: CallbackQuery):
         await call.answer("Позиция недоступна.", show_alert=True)
         return
 
-    stars = parse_stars_price(p["price"])
-    if not stars:
-        await call.answer("Для этой позиции не указана цена в звёздах.", show_alert=True)
-        return
-
-    payload = json.dumps(
-        {"product_id": p["id"], "details": details[:200]}, separators=(",", ":")
-    )
-    await bot.send_invoice(
-        chat_id=call.message.chat.id,
-        title=p["name"][:32],
-        description=f"{p['category']} — {p['name']}"[:255],
-        payload=payload,
-        currency="XTR",
-        prices=[LabeledPrice(label=p["name"][:64], amount=stars)],
-    )
-    await call.answer("Счёт на оплату звёздами отправлен")
+    try:
+        await send_stars_invoice_for_product(call.message.chat.id, p, details)
+        await call.answer("Счёт на оплату звёздами отправлен")
+    except Exception as exc:
+        logger.warning("Ошибка отправки счёта: %s", exc)
+        await call.answer("Не удалось выставить счёт в звёздах", show_alert=True)
 
 
 @dp.pre_checkout_query()
@@ -559,7 +607,220 @@ async def lifespan(_: FastAPI):
             pass
 
 
-app = FastAPI(title="Shop Admin", lifespan=lifespan)
+app = FastAPI(title="Shop & Admin", lifespan=lifespan)
+
+
+class WebAppInvoiceReq(BaseModel):
+    init_data: str = Field(..., min_length=1)
+    product_id: int = Field(..., gt=0)
+    details: str = Field(default="Без комментария", max_length=200)
+
+
+class WebAppOrderReq(BaseModel):
+    init_data: str = Field(..., min_length=1)
+    product_id: int = Field(..., gt=0)
+    details: str = Field(default="Без комментария", max_length=1500)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/products")
+async def api_products():
+    with db() as c:
+        rows = c.execute(
+            "SELECT id, category, name, price FROM products WHERE active=1 ORDER BY id"
+        ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["stars"] = parse_stars_price(d["price"])
+        items.append(d)
+    return {"products": items}
+
+
+@app.post("/api/webapp/stars-invoice")
+async def api_webapp_stars_invoice(body: WebAppInvoiceReq):
+    verified = verify_init_data(body.init_data, BOT_TOKEN)
+    if not verified or "user_data" not in verified:
+        raise HTTPException(401, "Невалидный initData")
+    uid = int(verified["user_data"]["id"])
+    with db() as c:
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (body.product_id,)
+        ).fetchone()
+    if not p:
+        raise HTTPException(404, "Товар не найден")
+    try:
+        await send_stars_invoice_for_product(uid, p, body.details)
+    except Exception as exc:
+        logger.exception("Ошибка отправки счёта из WebApp: %s", exc)
+        raise HTTPException(400, str(exc))
+    return JSONResponse({"ok": True, "message": "Счёт на оплату звёздами отправлен в чат"})
+
+
+@app.post("/api/webapp/request-order")
+async def api_webapp_request_order(body: WebAppOrderReq):
+    verified = verify_init_data(body.init_data, BOT_TOKEN)
+    if not verified or "user_data" not in verified:
+        raise HTTPException(401, "Невалидный initData")
+    u_data = verified["user_data"]
+    uid = int(u_data["id"])
+    username = str(u_data.get("username") or "")
+    full_name = str(
+        " ".join(x for x in [u_data.get("first_name"), u_data.get("last_name")] if x)
+        or username
+        or f"User {uid}"
+    )
+    details = (body.details or "").strip()[:1500] or "Без комментария"
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    with db() as c:
+        p = c.execute(
+            "SELECT * FROM products WHERE id=? AND active=1", (body.product_id,)
+        ).fetchone()
+        if not p:
+            raise HTTPException(404, "Товар не найден")
+        cur = c.execute(
+            """
+            INSERT INTO orders(user_id, username, full_name, category, product, price, details, status, created_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, 'Новая', ?)
+            """,
+            (uid, username, full_name, p["category"], p["name"], p["price"], details, now_str),
+        )
+        order_id = cur.lastrowid
+
+    class MiniUser:
+        def __init__(self, i, un, fn):
+            self.id = i
+            self.username = un
+            self.full_name = fn
+
+    await notify_admins_order(
+        order_id=order_id,
+        user=MiniUser(uid, username, full_name),
+        category=p["category"],
+        product_name=p["name"],
+        price=p["price"],
+        details=details,
+    )
+    return JSONResponse({"ok": True, "order_id": order_id, "message": f"Заявка №{order_id} создана"})
+
+
+@app.get("/app", response_class=HTMLResponse)
+async def webapp_page(_: Request):
+    return """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Магазин</title><script src="https://telegram.org/js/telegram-web-app.js"></script><style>
+*{box-sizing:border-box}body{margin:0;background:#101012;color:#eee;font:15px Arial,sans-serif;padding:16px}
+.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.cats{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;margin-bottom:12px}
+.cat{background:#1b1b1f;color:#ccc;border:1px solid #333338;border-radius:20px;padding:7px 14px;cursor:pointer;white-space:nowrap}
+.cat.active{background:#eee;color:#111;border-color:#eee;font-weight:700}
+input{width:100%;background:#1b1b1f;color:#eee;border:1px solid #333338;border-radius:10px;padding:11px;margin-bottom:12px}
+.card{background:#1b1b1f;border:1px solid #333338;border-radius:14px;padding:14px;margin-bottom:10px}
+.row{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.btns{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+button{background:#eee;color:#111;border:0;border-radius:9px;padding:9px 13px;cursor:pointer;font-weight:600}
+button.sec{background:#303036;color:#eee}
+.muted{color:#aaa;font-size:13px}
+</style></head><body>
+<div class="top"><h2 style="margin:0">Каталог</h2><span class="muted">⭐ Stars & Заявки</span></div>
+<div class="cats" id="cats"></div>
+<input id="details" placeholder="Комментарий к заказу (необязательно)" maxlength="1500">
+<div id="list">Загрузка...</div>
+<p class="muted" id="status"></p>
+<script>
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
+let products = [], activeCat = "Все";
+const catsEl = document.getElementById("cats"), listEl = document.getElementById("list"), statusEl = document.getElementById("status");
+
+function renderCats() {
+  const uniq = ["Все", ...new Set(products.map(p => p.category))];
+  catsEl.innerHTML = "";
+  for (const c of uniq) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "cat" + (c === activeCat ? " active" : "");
+    b.textContent = c;
+    b.onclick = () => { activeCat = c; renderCats(); renderList(); };
+    catsEl.appendChild(b);
+  }
+}
+
+async function callApi(url, productId) {
+  if (!tg.initData) { statusEl.textContent = "Открой внутри Telegram."; return; }
+  statusEl.textContent = "Отправляем...";
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ init_data: tg.initData, product_id: productId, details: document.getElementById("details").value.trim() || "Без комментария" })
+  });
+  const d = await r.json();
+  statusEl.textContent = d.message || d.detail || "Готово";
+  if (r.ok) setTimeout(() => tg.close(), 900);
+}
+
+function renderList() {
+  const items = activeCat === "Все" ? products : products.filter(p => p.category === activeCat);
+  listEl.innerHTML = "";
+  for (const p of items) {
+    const div = document.createElement("div");
+    div.className = "card";
+    div.innerHTML = `<div class="row"><div><strong>${p.name}</strong><div class="muted">${p.category}</div></div><strong>${p.price}</strong></div><div class="btns"></div>`;
+    const btns = div.querySelector(".btns");
+    if (p.stars) {
+      const b1 = document.createElement("button");
+      b1.type = "button"; b1.textContent = `⭐ Оплатить ${p.stars} звёзд`;
+      b1.onclick = () => callApi("/api/webapp/stars-invoice", p.id);
+      btns.appendChild(b1);
+    }
+    const b2 = document.createElement("button");
+    b2.type = "button"; b2.className = "sec"; b2.textContent = "📩 Заявка";
+    b2.onclick = () => callApi("/api/webapp/request-order", p.id);
+    btns.appendChild(b2);
+    listEl.appendChild(div);
+  }
+}
+
+(async () => {
+  try {
+    const r = await fetch("/api/products");
+    const d = await r.json();
+    products = d.products || [];
+    renderCats(); renderList();
+  } catch (_) { listEl.textContent = "Ошибка загрузки каталога"; }
+})();
+</script></body></html>"""
+
+
+def _render_order_row(r) -> str:
+    stars_html = f"<br><span class='muted'>⭐ {r['stars_amount']}</span>" if r["stars_amount"] else ""
+    charge_html = (
+        f"<br><span class='muted'>Charge: {html.escape(r['telegram_payment_charge_id'])}</span>"
+        if r["telegram_payment_charge_id"]
+        else ""
+    )
+    statuses = ["Новая", "Оплачена (⭐)", "В работе", "Выполнена", "Отменена", "Возвращена"]
+    options = "".join(
+        f"<option {'selected' if s == r['status'] else ''}>{html.escape(s)}</option>"
+        for s in statuses
+    )
+    refund_btn = (
+        f"<form method='post' action='/order/{r['id']}/refund'><button class='danger'>Вернуть ⭐</button></form>"
+        if r["telegram_payment_charge_id"] and r["status"] != "Возвращена"
+        else ""
+    )
+    return (
+        f"<tr>"
+        f"<td>#{r['id']}<br><span class='muted'>{html.escape(r['created_at'])}</span></td>"
+        f"<td>{html.escape(r['product'])}<br>{html.escape(r['price'])}{stars_html}</td>"
+        f"<td>{html.escape(r['full_name'] or '')}<br>@{html.escape(r['username'] or '—')}<br>ID: {r['user_id']}</td>"
+        f"<td>{html.escape(r['details'] or '')}{charge_html}</td>"
+        f"<td><form method='post' action='/order/{r['id']}/status'><select name='status'>{options}</select><button>Обновить</button></form>{refund_btn}</td>"
+        f"</tr>"
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -568,12 +829,8 @@ async def dashboard(
 ):
     check_auth(credentials)
     with db() as c:
-        products = c.execute(
-            "SELECT * FROM products ORDER BY category, id"
-        ).fetchall()
-        orders = c.execute(
-            "SELECT * FROM orders ORDER BY id DESC LIMIT 100"
-        ).fetchall()
+        products = c.execute("SELECT * FROM products ORDER BY category, id").fetchall()
+        orders = c.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 100").fetchall()
         total = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
         stars_sum = (
             c.execute(
@@ -595,20 +852,7 @@ async def dashboard(
         for r in products
     )
 
-    statuses = ["Новая", "Оплачена (⭐)", "В работе", "Выполнена", "Отменена", "Возвращена"]
-    o_rows = "".join(
-        f"<tr><td>#{r['id']}<br><span class='muted'>{html.escape(r['created_at'])}</span></td>"
-        f"<td>{html.escape(r['product'])}<br>{html.escape(r['price'])}"
-        f"{f'<br><span class=\"muted\">⭐ {r[\"stars_amount\"]}</span>' if r['stars_amount'] else ''}</td>"
-        f"<td>{html.escape(r['full_name'] or '')}<br>@{html.escape(r['username'] or '—')}<br>ID: {r['user_id']}</td>"
-        f"<td>{html.escape(r['details'] or '')}"
-        f"{f'<br><span class=\"muted\">Charge: {html.escape(r[\"telegram_payment_charge_id\"])}</span>' if r['telegram_payment_charge_id'] else ''}</td>"
-        f"<td><form method='post' action='/order/{r['id']}/status'>"
-        f"<select name='status'>{''.join(f'<option {\"selected\" if s==r[\"status\"] else \"\"}>{s}</option>' for s in statuses)}</select>"
-        f"<button>Обновить</button></form>"
-        f"{f'<form method=\"post\" action=\"/order/{r[\"id\"]}/refund\"><button class=\"danger\">Вернуть ⭐</button></form>' if r['telegram_payment_charge_id'] and r['status'] != 'Возвращена' else ''}</td></tr>"
-        for r in orders
-    )
+    o_rows = "".join(_render_order_row(r) for r in orders)
 
     body = (
         f"<h1>Админ-панель магазина</h1>"
@@ -656,9 +900,7 @@ async def edit_product(
 
 
 @app.post("/product/{pid}/toggle")
-async def toggle_product(
-    pid: int, credentials: HTTPBasicCredentials = Depends(security)
-):
+async def toggle_product(pid: int, credentials: HTTPBasicCredentials = Depends(security)):
     check_auth(credentials)
     with db() as c:
         c.execute("UPDATE products SET active=1-active WHERE id=?", (pid,))
@@ -666,9 +908,7 @@ async def toggle_product(
 
 
 @app.post("/product/{pid}/delete")
-async def delete_product(
-    pid: int, credentials: HTTPBasicCredentials = Depends(security)
-):
+async def delete_product(pid: int, credentials: HTTPBasicCredentials = Depends(security)):
     check_auth(credentials)
     with db() as c:
         c.execute("DELETE FROM products WHERE id=?", (pid,))
@@ -691,9 +931,7 @@ async def order_status(
 
 
 @app.post("/order/{oid}/refund")
-async def refund_order(
-    oid: int, credentials: HTTPBasicCredentials = Depends(security)
-):
+async def refund_order(oid: int, credentials: HTTPBasicCredentials = Depends(security)):
     check_auth(credentials)
     with db() as c:
         order = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
